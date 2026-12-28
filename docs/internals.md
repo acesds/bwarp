@@ -58,18 +58,18 @@ The rows are the n + 1 sorted rotations, and row 0 is the sentinel's. The stored
 
 ## Tuning
 
-`src/cuda/tuning.h` has the launch and partitioning parameters. In a build with `-DBWARP_TUNING=ON`, each can be overridden by an environment variable, so that one binary can try many values. Such a build prints the values in use to stderr, and reports invalid ones and ignores them.
+`src/cuda/tuning.h` has the launch and partitioning parameters. In a build with `-DBWARP_TUNING=ON`, each can be overridden by an environment variable, so that one binary can try many values. Such a build prints the values in use to stderr, and reports invalid ones and ignores them. The defaults in brackets are for GPUs with compute capability 8.x ([why](rtx3090.md#parameters)).
 
 | Variable | Meaning | Default |
 |---|---|---|
 | `BWARP_TUNE_THREADS` | Threads per block of the BWT's element-wise kernels | 256 |
 | `BWARP_TUNE_PARTITION_THRESHOLD` | Random writes above which they are partitioned first | 2^22 |
 | `BWARP_TUNE_PARTITION_BITS` | Radix bits of that partitioning pass | 8 |
-| `BWARP_TUNE_MERGE_G` | Splitter spacing | 128 |
+| `BWARP_TUNE_MERGE_G` | Splitter spacing | 128 (256) |
 | `BWARP_TUNE_MERGE_TILE` | Elements per merge tile | 256 |
 | `BWARP_TUNE_MERGE_CAPACITY` | Records per tile in shared memory | 480 |
 | `BWARP_TUNE_MERGE_THREADS` | Threads per merge block | 256 |
-| `BWARP_TUNE_MERGE_OVERFLOW_CAPACITY` | Records per tile of the overflow merge | 960 |
-| `BWARP_TUNE_MERGE_OVERFLOW_THREADS` | Threads per overflow merge block | 512 |
+| `BWARP_TUNE_MERGE_OVERFLOW_CAPACITY` | Records per tile of the overflow merge | 960 (1280) |
+| `BWARP_TUNE_MERGE_OVERFLOW_THREADS` | Threads per overflow merge block | 512 (640) |
 | `BWARP_TUNE_MERGE_LEVELS` | Levels of splitter merging below the top one | 1 |
 | `BWARP_TUNE_STAGING_MB` | Size of a pinned transfer buffer in MiB | 8 |

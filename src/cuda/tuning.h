@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cuda_runtime.h>
 
 #ifdef BWARP_TUNING
 #include <cstdio>
@@ -33,6 +34,20 @@ namespace gpusa {
         int mergeLevels = 1;
         size_t stagingBytes = size_t(8) << 20;
     };
+
+    // Returns the parameters for the first CUDA device (docs/internals.md, "Tuning").
+    inline Tuning defaultTuning() {
+        Tuning t;
+        int major = 0;
+
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major == 8) {
+            t.mergeG = 256;
+            t.mergeOverflowCapacity = 1280;
+            t.mergeOverflowThreads = 640;
+        }
+
+        return t;
+    }
 
 #ifdef BWARP_TUNING
     namespace tuningDetail {
@@ -61,8 +76,8 @@ namespace gpusa {
         }
 
         inline Tuning load() {
-            const Tuning defaults;
-            Tuning t;
+            const Tuning defaults = defaultTuning();
+            Tuning t = defaults;
             uint32_t stagingMiB = static_cast<uint32_t>(t.stagingBytes >> 20);
 
             read("BWARP_TUNE_THREADS", t.threads, 64, 1024);
@@ -116,7 +131,7 @@ namespace gpusa {
     }
 #else
     inline const Tuning& tuning() {
-        static constexpr Tuning t{};
+        static const Tuning t = defaultTuning();
         return t;
     }
 #endif

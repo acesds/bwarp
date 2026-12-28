@@ -204,7 +204,7 @@ namespace {
 
         if (required + kGpuMemoryReserve > device.freeBytes) {
             snprintf(lastError, sizeof lastError,
-            "needs %lld MiB of device memory plus %lld MiB reserve, %lld MiB free",
+                "needs %lld MiB of device memory plus %lld MiB reserve, %lld MiB free",
                 static_cast<long long>(required >> 20), static_cast<long long>(kGpuMemoryReserve >> 20),
                 static_cast<long long>(device.freeBytes >> 20));
             return GpuStatus::NotEnoughMemory;
