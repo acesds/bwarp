@@ -14,25 +14,17 @@
 #include <vector>
 
 // Reads a whole file into out, with padding zero bytes at the end.
-// Returns false if the file can't be opened or read.
 bool readWholeFile(const char* path, std::vector<uint8_t>& out, size_t padding = 0);
 
 // Writes a new file, or with append, appends to an existing one.
-// Returns false if the file can't be opened or written.
 bool writeWholeFile(const char* path, const void* data, size_t size, bool append = false);
 
-// Same as writeWholeFile(), but on Windows past the file cache, which is faster for large files: if size is at
-// least 32 MiB and data aligned to 4 KiB, as page-locked memory is. Otherwise writes through the cache.
+// Same as writeWholeFile(), but on Windows past the file cache if size >= 32 MiB and data is aligned to 4 KiB.
 bool writeFileDirect(const char* path, const void* data, size_t size, bool append = false);
 
-// Reads size bytes from a file into buffer, starting at offset.
-// Returns false if the file can't be opened or read, or if the file has fewer than size bytes.
 bool readFileInto(const char* path, void* buffer, size_t size, uint64_t offset = 0);
 
 // Reads a BWT file, divsufsort's format: n and the primary index as int32, then the n bytes.
-// Returns false if the file can't be opened or read, or is malformed.
 bool readBwtFile(const char* path, std::vector<uint8_t>& out, int32_t& primary);
 
-// Writes a BWT file in the same format.
-// Returns false if the file can't be opened or written.
 bool writeBwtFile(const char* path, const uint8_t* bwt, int32_t n, int32_t primary);

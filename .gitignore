@@ -67,10 +67,7 @@ vcpkg_installed/
 Testing/
 .cache/
 
-# tools/tune.sh output
-tune-results/
-
-# enwik8 and enwik9 for tools/tune.sh
+# benchmark inputs
 /enwik8
 /enwik9
 /enwik*.zip

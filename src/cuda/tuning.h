@@ -1,24 +1,7 @@
 /*
- * tuning.h - Host-side launch and partitioning parameters of the GPU variant.
+ * tuning.h - Launch and partitioning parameters of the GPU code.
  *
- * By default they are the constants below. Built with -DBWARP_TUNING=ON, each can be overridden by an
- * environment variable, read once, so one binary can sweep them (tools/tune.sh). The effective values
- * are printed to stderr on first use. An invalid value is reported and the default kept.
- *
- *   BWARP_TUNE_THREADS                   threads per block of the BWT's element-wise kernels   (256)
- *   BWARP_TUNE_PARTITION_THRESHOLD       random writes above which they are partitioned first  (2^22)
- *   BWARP_TUNE_PARTITION_BITS            radix bits of that partitioning pass                  (8)
- *   BWARP_TUNE_MERGE_G                   splitter spacing                                      (128)
- *   BWARP_TUNE_MERGE_TILE                elements per merge tile                               (256)
- *   BWARP_TUNE_MERGE_CAPACITY            records per tile in shared memory                     (480)
- *   BWARP_TUNE_MERGE_THREADS             threads per merge block                               (256)
- *   BWARP_TUNE_MERGE_OVERFLOW_CAPACITY   records per tile of the overflow merge                (960)
- *   BWARP_TUNE_MERGE_OVERFLOW_THREADS    threads per overflow merge block                      (512)
- *   BWARP_TUNE_MERGE_LEVELS              levels of splitter merging below the top one          (1)
- *   BWARP_TUNE_STAGING_MB                pinned staging chunk for transfers, in MiB            (8)
- *
- * The constraints (capacity <= 2 * threads, threads a multiple of 32 from 64 to 1024) are checked here. A setting
- * a kernel can't launch with (the overflow merge at 1024 threads: too many registers) fails with a CUDA error.
+ * Builds with -DBWARP_TUNING=ON can override them with environment variables (docs/internals.md, "Tuning").
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * Copyright (c) 2026 Alex Schumacher
@@ -96,7 +79,8 @@ namespace gpusa {
             t.stagingBytes = size_t(stagingMiB) << 20;
 
             if (!validThreads(t.threads)) {
-                std::fprintf(stderr, "bwarp: BWARP_TUNE_THREADS must be a multiple of 32, using %u\n", defaults.threads);
+                std::fprintf(stderr, "bwarp: BWARP_TUNE_THREADS must be a multiple of 32, using %u\n",
+                    defaults.threads);
                 t.threads = defaults.threads;
             }
 

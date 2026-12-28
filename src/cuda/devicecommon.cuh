@@ -39,21 +39,21 @@ namespace gpusa {
     constexpr int kCoverPeriod = 32;
     constexpr int kCoverSize = GpuCover::kSize;
     constexpr int kClasses = GpuCover::kNextSampleDistanceCount;  // d = 0 (the sample) to 6
-    // Threads per block of the element-wise kernels (tuning.h).
     inline unsigned threadsPerBlock() {
         return tuning().threads;
     }
 
-    static_assert(kCoverPeriod == 32 && kCoverSize == 7 && kClasses == 7, "the tables below assume the cover modulo 32");
+    static_assert(kCoverPeriod == 32 && kCoverSize == 7 && kClasses == 7,
+        "the tables below assume the cover modulo 32");
 
-    // Zeroed padding: 8-byte loads at up to n + 31 stay inside.
+    // Zeros after the text, so that 8-byte loads can go past its end.
     constexpr size_t kTextPaddingWords = 8;
 
-    // Zeroed padding: a window of kCoverSize ranks at any position <= n.
+    // Zeros after the ranks, so that a window of kCoverSize ranks can go past their end.
     constexpr size_t kRankPadding = 8;
 
-    __constant__ uint8_t cBelow[kCoverPeriod];                     // cover residues below r
-    __constant__ uint8_t cResidue[kCoverSize];                     // the cover
+    __constant__ uint8_t cBelow[kCoverPeriod];                     // number of cover residues below r
+    __constant__ uint8_t cResidue[kCoverSize];
     __constant__ uint8_t cTieOffset[kCoverPeriod][kCoverPeriod];   // smallest k with a + k, b + k sampled
     __constant__ uint8_t cWindowSlot[kCoverPeriod][kCoverPeriod];  // [a][k]: rank of a + k in a's window
     __constant__ uint8_t cClassResidue[kClasses][kCoverPeriod];    // residues with distance d, ascending
@@ -123,8 +123,6 @@ namespace gpusa {
         }
     };
 
-    // Above this many random writes, one radix pass on the top bits of the target first, so L2 combines them
-    // (2^22 writes and 8 bits by default; tuning.h).
     inline uint32_t partitionThreshold() {
         return tuning().partitionThreshold;
     }
@@ -146,7 +144,7 @@ namespace gpusa {
         return static_cast<unsigned>((count + threads - 1) / threads);
     }
 
-    // Index of the first sample position >= p in the rank array.
+    // Returns the index in the rank array of the first sample position >= p.
     __device__ __forceinline__ uint32_t compactIndex(uint32_t p) {
         return (p / kCoverPeriod) * kCoverSize + cBelow[p % kCoverPeriod];
     }
@@ -156,14 +154,14 @@ namespace gpusa {
                __byte_perm(static_cast<uint32_t>(x >> 32), 0, 0x0123);
     }
 
-    // The 8 text bytes at p, big-endian.
+    // Returns the 8 text bytes at p, big-endian.
     __device__ __forceinline__ uint64_t load8(const uint64_t* __restrict__ words, uint32_t p) {
         const uint64_t lo = words[p / 8], hi = words[p / 8 + 1];
         const uint32_t shift = (p % 8) * 8;
         return byteSwap64(shift ? (lo >> shift) | (hi << (64 - shift)) : lo);
     }
 
-    // Tracks the bytes in use and their peak; frees what's left on destruction.
+    // Allocates device memory, tracks its peak, and frees what's left on destruction.
     class DeviceMemory {
      public:
         // With a pool, allocations are stream-ordered and the memory stays reserved.
@@ -247,7 +245,7 @@ namespace gpusa {
         DeviceMemory memory;
         CoverTables tables;
         uint32_t n = 0;
-        uint32_t m = 0;              // sample size
+        uint32_t m = 0;
         uint64_t* text = nullptr;    // textWords(n) words, zero past the text
         uint32_t* ranks = nullptr;   // rankEntries(n) entries, zero past the sample
     };

@@ -49,7 +49,7 @@ namespace {
         }
     };
 
-    // a * b mod P, polynomials over GF(2), reflected as CRCs are (zlib's multmodp()).
+    // Returns a * b mod P for reflected polynomials over GF(2), as multmodp() in zlib.
     uint32_t multiplyModP(uint32_t a, uint32_t b) {
         uint32_t m = 1u << 31, p = 0;
 
@@ -85,7 +85,7 @@ namespace {
         return t;
     }
 
-    // x^(n * 2^k) mod P.
+    // Returns x^(n * 2^k) mod P.
     uint32_t x2nModP(uint64_t n, uint32_t k) {
         uint32_t p = 1u << 31;  // x^0
 
@@ -128,8 +128,7 @@ namespace {
         return has;
     }
 
-    // Three independent streams over thirds of the data, as the instruction's latency is three times its
-    // throughput, combined at the end.
+    // Runs three streams over thirds of the data, to hide the instruction's latency, and combines them.
     BWARP_TARGET_SSE42 uint32_t updateSse42(uint32_t reg, const uint8_t* p, size_t size) {
         uint64_t r = reg;
 
@@ -155,7 +154,7 @@ namespace {
                 r2 = _mm_crc32_u64(r2, v2);
             }
 
-            // Raw registers combine as CRCs do without the inversions: shift the first past the others.
+            // Shift the first parts past the later ones to combine them.
             const uint32_t shift = x2nModP(third, 3);
             r = multiplyModP(shift, multiplyModP(shift, static_cast<uint32_t>(r)) ^ static_cast<uint32_t>(r1)) ^
                 static_cast<uint32_t>(r2);
@@ -199,7 +198,7 @@ uint32_t crc32cCombine(uint32_t crcA, uint32_t crcB, uint64_t sizeB) {
 uint32_t crc32c(const void* data, size_t size, uint32_t crc) {
     const auto* p = static_cast<const uint8_t*>(data);
 
-    // Large inputs in parts on as many threads, at most 8, as memory bandwidth runs out beyond.
+    // Split large inputs over up to 8 threads. More are limited by the memory bandwidth.
     constexpr size_t kMinPart = size_t(16) << 20;
     const size_t threads = std::min<size_t>({8, std::max(1u, std::thread::hardware_concurrency()), size / kMinPart});
 

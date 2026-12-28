@@ -1,10 +1,5 @@
 /*
- * samplerank.cuh - Ranks the sample suffixes: character passes, then prefix doubling.
- *
- * The unresolved suffixes form a list of positions. Each one's group id, the number of sample suffixes known
- * to be smaller, lives in the rank array, which ends up holding the ranks. A pass sorts the list by a subkey,
- * then stably by group id, and splits groups where the subkey changes. Groups of one leave the list.
- * Doubling rounds use the group id at p + h, h = 32, 64, ... (Larsson-Sadakane without in-round refinement).
+ * samplerank.cuh - Ranks the sample suffixes with radix sorts, then prefix doubling (docs/internals.md).
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * From sadcs (https://github.com/acesds/sadcs), BWT path only.
@@ -23,9 +18,9 @@
 
 namespace gpusa {
     constexpr int kKeyChars = 7;
-    constexpr int kCharacterPasses = 4;  // the wide first pass and 3 of 7 characters
-    constexpr int kWideHead = 8;         // the first pass: characters of the major key
-    constexpr int kWideTail = 7;         // and of the minor key, followed by a 4-bit length tag
+    constexpr int kCharacterPasses = 4;                 // the wide first pass and 3 of 7 characters
+    constexpr int kWideHead = 8;                        // the first pass: characters of the major key
+    constexpr int kWideTail = 7;                        // and of the minor key, followed by a 4-bit length tag
     constexpr int kWideChars = kWideHead + kWideTail;
     constexpr int kWideTailBits = 8 * kWideTail + 4;
 
@@ -33,7 +28,7 @@ namespace gpusa {
         "doubling needs groups sharing v characters");
     static_assert(kWideChars < 16 && kWideTail < 8, "the length tag has 4 bits");
 
-    // The 7 characters at p, big-endian, and the remaining length (capped at 7) in the low byte; 0 past the end.
+    // Returns the 7 characters at p, big-endian, with min(n - p, 7) in the low byte, or 0 past the end.
     __device__ __forceinline__ uint64_t suffixKey(const uint64_t* __restrict__ words, uint32_t n, uint32_t p) {
         if (p >= n) {
             return 0;
@@ -49,8 +44,7 @@ namespace gpusa {
         return (characters & (~uint64_t(0) << (64 - 8 * remaining))) | remaining;
     }
 
-    // First pass, major key: characters 0 to 7. Zero padding needs no length tag here; the minor key's tag
-    // breaks the ties it causes.
+    // First pass, major key: characters 0 to 7, zero-padded; the minor key breaks the ties this causes.
     __device__ __forceinline__ uint64_t wideHeadKey(const uint64_t* __restrict__ words, uint32_t n, uint32_t p) {
         const uint32_t remaining = n - p;
         const uint64_t characters = load8(words, p);
@@ -81,7 +75,7 @@ namespace gpusa {
         bool doubling;
     };
 
-    // Doubling: 1 + the group id at p + h, 0 past the end.
+    // When doubling, returns 1 + the group id at p + h, or 0 past the end.
     __device__ __forceinline__ uint64_t subkey(const PassInput& in, uint32_t p) {
         if (in.doubling) {
             const uint32_t q = p + in.offset;
@@ -100,7 +94,8 @@ namespace gpusa {
     }
 
     template <class Key>
-    __global__ void makeSubkeys(PassInput in, const uint32_t* __restrict__ positions, Key* __restrict__ keys, uint32_t u) {
+    __global__ void makeSubkeys(PassInput in, const uint32_t* __restrict__ positions, Key* __restrict__ keys,
+        uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < u) {
@@ -108,7 +103,8 @@ namespace gpusa {
         }
     }
 
-    __global__ void makeWideKeys(PassInput in, bool tail, const uint32_t* __restrict__ positions, uint64_t* __restrict__ keys, uint32_t u) {
+    __global__ void makeWideKeys(PassInput in, bool tail, const uint32_t* __restrict__ positions,
+        uint64_t* __restrict__ keys, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < u) {
@@ -118,7 +114,8 @@ namespace gpusa {
         }
     }
 
-    __global__ void gatherGroups(const uint32_t* __restrict__ ranks, const uint32_t* __restrict__ positions, uint32_t* __restrict__ groups, uint32_t u) {
+    __global__ void gatherGroups(const uint32_t* __restrict__ ranks, const uint32_t* __restrict__ positions,
+        uint32_t* __restrict__ groups, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < u) {
@@ -126,7 +123,7 @@ namespace gpusa {
         }
     }
 
-    // A max-scan of these gives each element its group's start.
+    // Marks the group starts. A max-scan then gives each element the start of its group.
     __global__ void markGroupStarts(const uint32_t* __restrict__ groups, uint32_t* __restrict__ out, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -135,16 +132,17 @@ namespace gpusa {
         }
     }
 
-    // The new id (old id + offset in the old group) at each new group's start, else 0; a max-scan spreads it.
-    // sortedKeys: the subkeys in list order, or null to recompute them. All lanes must reach the shuffle.
+    // Writes the new id at each new group's start, else 0. sortedKeys may be null, to recompute the subkeys.
     template <class Key>
-    __global__ void markNewGroups(PassInput in, const Key* __restrict__ sortedKeys, const uint32_t* __restrict__ positions, const uint32_t* __restrict__ groups, const uint32_t* __restrict__ groupStarts, uint32_t* __restrict__ out, uint32_t u) {
+    __global__ void markNewGroups(PassInput in, const Key* __restrict__ sortedKeys,
+        const uint32_t* __restrict__ positions, const uint32_t* __restrict__ groups,
+        const uint32_t* __restrict__ groupStarts, uint32_t* __restrict__ out, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
         const bool active = t < u;
 
         const uint32_t p = active ? positions[t] : 0;
         const uint64_t key = !active ? 0 : sortedKeys ? uint64_t(sortedKeys[t]) : subkey(in, p);
-        uint64_t previous = __shfl_up_sync(0xFFFFFFFFu, key, 1);
+        uint64_t previous = __shfl_up_sync(0xFFFFFFFFu, key, 1);  // all lanes must get here
 
         if (!active) {
             return;
@@ -164,8 +162,9 @@ namespace gpusa {
         out[t] = head ? group + t - groupStarts[t] : 0;
     }
 
-    // markNewGroups() for the first pass. The minor key, a random text read, is needed only on ties.
-    __global__ void markWideGroups(PassInput in, const uint64_t* __restrict__ sortedKeys, const uint32_t* __restrict__ positions, uint32_t* __restrict__ out, uint32_t u) {
+    // Same as markNewGroups(), for the first pass. Reads the minor key from the text only on ties.
+    __global__ void markWideGroups(PassInput in, const uint64_t* __restrict__ sortedKeys,
+        const uint32_t* __restrict__ positions, uint32_t* __restrict__ out, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
         const bool active = t < u;
         const uint64_t key = active ? sortedKeys[t] : 0;
@@ -191,7 +190,8 @@ namespace gpusa {
         out[t] = head ? t : 0;
     }
 
-    __global__ void markSegmentHeads(const uint32_t* __restrict__ groups, uint32_t* __restrict__ out, const int* __restrict__ count, uint32_t bound) {
+    __global__ void markSegmentHeads(const uint32_t* __restrict__ groups, uint32_t* __restrict__ out,
+        const int* __restrict__ count, uint32_t bound) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
         const uint32_t u = static_cast<uint32_t>(*count);
 
@@ -206,8 +206,9 @@ namespace gpusa {
         }
     };
 
-    // offsets[count] = u; the largest segment into *largest.
-    __global__ void finishSegments(uint32_t* __restrict__ offsets, const int* __restrict__ count, const int* __restrict__ length, int* __restrict__ largest) {
+    // Appends u to the group offsets and finds the largest group.
+    __global__ void finishSegments(uint32_t* __restrict__ offsets, const int* __restrict__ count,
+        const int* __restrict__ length, int* __restrict__ largest) {
         const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
         const uint32_t segments = static_cast<uint32_t>(*count);
         const uint32_t u = static_cast<uint32_t>(*length);
@@ -223,7 +224,8 @@ namespace gpusa {
         }
     }
 
-    __global__ void storeGroups(uint32_t* __restrict__ ranks, const uint32_t* __restrict__ positions, const uint32_t* __restrict__ ids, uint8_t* __restrict__ unresolved, uint32_t u) {
+    __global__ void storeGroups(uint32_t* __restrict__ ranks, const uint32_t* __restrict__ positions,
+        const uint32_t* __restrict__ ids, uint8_t* __restrict__ unresolved, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < u) {
@@ -234,7 +236,7 @@ namespace gpusa {
         }
     }
 
-    // Large lists: the unresolved flag in bit 31, so it moves with the id in the partition by position.
+    // Marks unresolved ids in bit 31, so that the flag moves with the id when partitioning.
     __global__ void flagIds(const uint32_t* __restrict__ ids, uint32_t* __restrict__ flagged, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -246,7 +248,8 @@ namespace gpusa {
         }
     }
 
-    __global__ void storeFlaggedGroups(uint32_t* __restrict__ ranks, const uint32_t* __restrict__ positions, const uint32_t* __restrict__ flagged, uint8_t* __restrict__ unresolved, uint32_t u) {
+    __global__ void storeFlaggedGroups(uint32_t* __restrict__ ranks, const uint32_t* __restrict__ positions,
+        const uint32_t* __restrict__ flagged, uint8_t* __restrict__ unresolved, uint32_t u) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < u) {
@@ -257,10 +260,7 @@ namespace gpusa {
         }
     }
 
-    // Memory: the position list and the 64-bit keys, both double-buffered (the key buffers also hold ids,
-    // scans and flags), plus CUB's scratch. A large list that keeps its group order into a doubling round
-    // keeps its group offsets too, so the round needs only a segmented sort (CUB sorts a segment in one
-    // block, hence kMaxSegment).
+    // Ranks the sample suffixes by prefix doubling (docs/internals.md, "BWT construction").
     class SampleRanking {
      public:
         explicit SampleRanking(Construction& c) : m_construction(c) {}
@@ -269,7 +269,7 @@ namespace gpusa {
             release();
         }
 
-        // Device bytes beyond the text and the ranks.
+        // Gets the device memory needed besides the text and the ranks.
         static cudaError_t workingBytes(uint32_t m, int64_t& bytes) {
             size_t temp = 0;
 
@@ -359,16 +359,17 @@ namespace gpusa {
                 static_cast<uint8_t*>(nullptr), static_cast<uint32_t*>(nullptr), static_cast<int*>(nullptr), m));
             GPUSA_TRY(cub::DeviceSelect::If(nullptr, sizes[4], static_cast<uint32_t*>(nullptr),
                 static_cast<uint32_t*>(nullptr), static_cast<int*>(nullptr), m, IsSegmentHead{}));
-            GPUSA_TRY(cub::DeviceSegmentedSort::StableSortPairs(nullptr, sizes[5], static_cast<const uint32_t*>(nullptr),
-                static_cast<uint32_t*>(nullptr), static_cast<const uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-                static_cast<int64_t>(m), static_cast<int64_t>(m / 2 + 1), static_cast<const uint32_t*>(nullptr),
+            GPUSA_TRY(cub::DeviceSegmentedSort::StableSortPairs(nullptr, sizes[5],
+                static_cast<const uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+                static_cast<const uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr), static_cast<int64_t>(m),
+                static_cast<int64_t>(m / 2 + 1), static_cast<const uint32_t*>(nullptr),
                 static_cast<const uint32_t*>(nullptr)));
             bytes = *std::max_element(sizes, sizes + 6);
 
             return cudaSuccess;
         }
 
-        // Leaves the still unresolved suffixes in m_positions[current] (current may flip) and their number in u.
+        // Runs one pass. Afterwards m_positions[current] has the u suffixes that are still unresolved.
         cudaError_t runPass(const PassInput& in, bool first, bool beforeDoubling, int& current, uint32_t& u) {
             if (m_groups) {
                 return groupedRound(in, current, u);
@@ -395,7 +396,8 @@ namespace gpusa {
 
             for (int k = wide ? 1 : 0; k >= 0 && !in.doubling; k--) {
                 if (wide) {
-                    makeWideKeys<<<blocksFor(u), threadsPerBlock()>>>(in, k == 1, m_positions[current], subkeys.Current(), u);
+                    makeWideKeys<<<blocksFor(u), threadsPerBlock()>>>(in, k == 1, m_positions[current],
+                        subkeys.Current(), u);
                 } else {
                     makeSubkeys<<<blocksFor(u), threadsPerBlock()>>>(in, m_positions[current], subkeys.Current(), u);
                 }
@@ -408,7 +410,7 @@ namespace gpusa {
                 current = bySubkey.selector ? current ^ 1 : current;
             }
 
-            // Subkeys are recomputed where needed, so both key buffers are free: four arrays of m words.
+            // The subkeys are recomputed when needed, so both key buffers are free: four arrays of m words.
             uint32_t* const groupBuffers[2] = {
                 reinterpret_cast<uint32_t*>(m_keys[0]), reinterpret_cast<uint32_t*>(m_keys[0]) + m};
             uint32_t* const scratch[2] = {
@@ -417,7 +419,7 @@ namespace gpusa {
             uint8_t* unresolved = reinterpret_cast<uint8_t*>(scratch[0]);
             uint32_t* heads = scratch[0];
             uint32_t* spare = scratch[1];   // free once the ids are made
-            uint32_t* groupsOut = nullptr;  // where the compacted group ids go, if the order is kept
+            uint32_t* groupsOut = nullptr;  // receives the group ids, if the list stays in group order
 
             if (first) {
                 // The first pass's sorted keys stay in Current() for markWideGroups().
@@ -425,7 +427,8 @@ namespace gpusa {
 
                 heads = alternate;
                 spare = alternate;
-                markWideGroups<<<blocksFor(u), threadsPerBlock()>>>(in, subkeys.Current(), m_positions[current], heads, u);
+                markWideGroups<<<blocksFor(u), threadsPerBlock()>>>(in, subkeys.Current(), m_positions[current], heads,
+                    u);
                 groupsOut = alternate;  // the head marks, free after the scan
                 ids = alternate + m;
                 unresolved = reinterpret_cast<uint8_t*>(subkeys.Current());
@@ -453,7 +456,7 @@ namespace gpusa {
             return storeAndCompact(current, u, ids, unresolved, spare, beforeDoubling ? groupsOut : nullptr);
         }
 
-        // A doubling round on a list kept in group order (m_groups, m_offsets).
+        // Runs a doubling round on a list in group order.
         cudaError_t groupedRound(const PassInput& in, int& current, uint32_t& u) {
             uint32_t* const arrays[4] = {
                 reinterpret_cast<uint32_t*>(m_keys[0]), reinterpret_cast<uint32_t*>(m_keys[0]) + m_construction.m,
@@ -490,22 +493,25 @@ namespace gpusa {
                 partitioned ? nullptr : z);
         }
 
-        // Stores the ids and keeps the unresolved elements; with groupsOut, also their ids and group offsets.
-        cudaError_t storeAndCompact(int& current, uint32_t& u, uint32_t* ids, uint8_t* unresolved, uint32_t* spare, uint32_t* groupsOut) {
+        // Stores the ids and keeps the unresolved suffixes. With groupsOut, also keeps their group ids and offsets.
+        cudaError_t storeAndCompact(int& current, uint32_t& u, uint32_t* ids, uint8_t* unresolved, uint32_t* spare,
+            uint32_t* groupsOut) {
             size_t bytes = m_tempBytes;
 
             m_groups = nullptr;
             groupsOut = u >= kGroupedMin ? groupsOut : nullptr;
 
             if (u < partitionThreshold()) {
-                storeGroups<<<blocksFor(u), threadsPerBlock()>>>(m_construction.ranks, m_positions[current], ids, unresolved, u);
+                storeGroups<<<blocksFor(u), threadsPerBlock()>>>(m_construction.ranks, m_positions[current], ids,
+                    unresolved, u);
 
                 if (groupsOut) {
-                    GPUSA_TRY(cub::DeviceSelect::Flagged(m_temp, bytes, ids, unresolved, groupsOut, m_selectedCount, u));
+                    GPUSA_TRY(cub::DeviceSelect::Flagged(m_temp, bytes, ids, unresolved, groupsOut, m_selectedCount,
+                        u));
                     bytes = m_tempBytes;
                 }
             } else {
-                // Partitioning by position combines the scattered writes; the next pass sorts the list anyway.
+                // Partition by position to combine the scattered writes. The next pass sorts the list anyway.
                 const int high = static_cast<int>(std::bit_width(m_construction.n - 1));
                 cub::DoubleBuffer<uint32_t> byPosition(m_positions[current], m_positions[current ^ 1]);
                 cub::DoubleBuffer<uint32_t> flagged(spare, ids);

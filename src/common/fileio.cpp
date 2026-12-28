@@ -19,8 +19,7 @@
 
 namespace {
 #if defined(_WIN32)
-    // Uncached writes need the data, its size and the file offset aligned to the sector size; 4 KiB is a multiple
-    // of any disk's.
+    // Uncached writes must be aligned to the sector size. 4 KiB works for all disks.
     constexpr size_t kDirectAlignment = 4096;
 
     // Smaller writes are faster through the cache, larger ones past it.
@@ -28,7 +27,7 @@ namespace {
 
     enum class Direct {
         Done,
-        Unavailable,  // the file can't be opened uncached (as on some network shares), or its size isn't aligned
+        Unavailable,  // the file can't be written uncached
         Failed,       // writing or closing failed
     };
 
@@ -51,7 +50,7 @@ namespace {
             }
         }
 
-        // Write in pieces of at most 64 MiB, a multiple of the alignment that WriteFile's DWORD takes.
+        // Write in pieces of 64 MiB, as WriteFile takes a 32-bit size.
         constexpr size_t kPiece = size_t(64) << 20;
         size_t done = 0;
 
@@ -69,7 +68,7 @@ namespace {
         return CloseHandle(file) && done == size ? Direct::Done : Direct::Failed;
     }
 #endif
-    // 64-bit seek and tell: the CRT's own on Windows, where long is 32 bits; fseeko() and ftello() elsewhere.
+    // 64-bit seek and tell, as long has only 32 bits on Windows.
     int seek64(FILE* fp, int64_t offset, int origin) {
 #if defined(_WIN32)
         return _fseeki64(fp, offset, origin);
@@ -86,7 +85,7 @@ namespace {
 #endif
     }
 
-    // File size in bytes, or -1; leaves fp at the start.
+    // Returns the file size, or -1 on failure. Leaves fp at the start.
     int64_t fileSize(FILE* fp) {
         if (seek64(fp, 0, SEEK_END) != 0) {
             return -1;
@@ -140,7 +139,7 @@ bool writeFileDirect(const char* path, const void* data, size_t size, bool appen
     if (size >= kDirectMinimum && reinterpret_cast<uintptr_t>(bytes) % kDirectAlignment == 0) {
         switch (writeUncached(path, bytes, head, append)) {
             case Direct::Done: {
-                // The tail, less than a sector, through the cache.
+                // Write the last partial sector through the cache.
                 if (head == size) {
                     return true;
                 }
@@ -179,7 +178,7 @@ bool readFileInto(const char* path, void* buffer, size_t size, uint64_t offset) 
         return false;
     }
 
-    // In pieces of at most 1 GiB, each one call underneath.
+    // Read in pieces of at most 1 GiB.
     constexpr size_t kPiece = size_t(1) << 30;
     size_t done = 0;
 
@@ -210,7 +209,7 @@ bool readBwtFile(const char* path, std::vector<uint8_t>& out, int32_t& primary) 
     primary = 0;
     bool ok = size >= 4 && fread(&blockSize, sizeof(blockSize), 1, fp) == 1 && blockSize >= 0;
 
-    // A single block: the whole text, or nothing at all for an empty one.
+    // The BWT of an empty text is stored without a primary index.
     if (ok && blockSize == 0) {
         ok = size == 4;
         out.clear();

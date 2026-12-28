@@ -35,6 +35,22 @@ Peak memory on enwik9, from polling the running processes:
 The GPU needs about 10 bytes of memory per input byte to compress a block. Blocks are at most 1 GiB,
 so a 16 GB card compresses enwik9 in one block.
 
+### RTX 3090 (2026-12-28)
+
+The same machine with an RTX 3090 instead, driver 621.47, measured the same way. v0.1.0 has no code for this
+GPU, so this is a build of the code after c2bc839, for sm_86 and sm_120; the compressed files have the
+same sizes. Each figure is the median of three runs of `tools\ltcb.ps1`, each the best of 3; the range is in
+brackets.
+
+| | enwik8 | enwik9 |
+|---|---|---|
+| Compression, ns/byte | 3.01 (2.98–3.28) | 2.07 (2.06–2.07) |
+| Decompression, ns/byte | 2.28 (2.23–2.32) | 1.12 (1.10–1.13) |
+
+[rtx3090.md](rtx3090.md) shows where the difference comes from. Later changes bring enwik9
+on the 3090 to 2.00 ns/byte for compression and 1.03 for decompression. They aren't in the table, as the 5070 Ti
+hasn't been measured with them.
+
 ## Settings
 
 - **`--segment 16 --slice 16`:** frequency tables and streams per 64 KiB instead of the default
@@ -43,7 +59,7 @@ so a 16 GB card compresses enwik9 in one block.
   options, as LTCB expects one setting for both.
 - **`--sample 20`** would save another 57 KB on enwik9 but doubles the inverse BWT. It isn't used.
 
-## Where the time goes (enwik9)
+## Where the time goes (enwik9, RTX 5070 Ti)
 
 - **Compression** (~1.6 s):
   - ~0.35 s fixed cost: CUDA initialisation (~90 ms), the 1 GiB page-locked buffer (~60 ms),
@@ -56,7 +72,8 @@ so a 16 GB card compresses enwik9 in one block.
 
 ## Test machine
 
-- **GPU:** NVIDIA GeForce RTX 5070 Ti (16 GB, sm_120), driver 610.88, CUDA 13.5.
+- **GPU:** NVIDIA GeForce RTX 5070 Ti (16 GB, sm_120), driver 610.88, CUDA 13.5. For the RTX 3090
+  figures: GeForce RTX 3090 (24 GB, sm_86), driver 621.47, CUDA 13.5.
 - **CPU and memory:** AMD Ryzen 7 5800X, 64 GB DDR4-3600.
 - **Drive and OS:** Samsung 970 NVMe SSD, Windows 11 Pro.
 

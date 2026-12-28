@@ -1,8 +1,8 @@
 /*
- * table.h - Coding of a segment's table, shared by the CPU codec and the GPU decoder.
+ * table.h - Coding of a segment's table, shared by the CPU codec and the GPU code.
  *
- * Each function is written once for both directions: a Coder's bit() and raw() return the bit they are given
- * when encoding and the decoded bit when decoding.
+ * Each function both encodes and decodes: a Coder's bit() and raw() take a bit when encoding and return it.
+ * When decoding, they ignore their input and return the decoded bit.
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * Copyright (c) 2026 Alex Schumacher
@@ -24,7 +24,8 @@ namespace bwarp {
      public:
         BWARP_HOST_DEVICE TableReader(const uint8_t* begin, const uint8_t* end) : m_w(end), m_end(end) {
             if (end - begin >= 4 && (end - begin) % 2 == 0) {
-                m_x = uint32_t(begin[0]) | uint32_t(begin[1]) << 8 | uint32_t(begin[2]) << 16 | uint32_t(begin[3]) << 24;
+                m_x = uint32_t(begin[0]) | uint32_t(begin[1]) << 8 | uint32_t(begin[2]) << 16 |
+                    uint32_t(begin[3]) << 24;
                 m_w = begin + 4;
                 m_ok = m_x >= kRansLow;
             }
@@ -75,7 +76,7 @@ namespace bwarp {
         bool m_ok = false;
     };
 
-    // Sums what a table's decisions cost, in 1/kCostScale bits, from a table of -log2(f / kProbScale) by f.
+    // Adds up the cost of a table's decisions, in 1/kCostScale bits.
     constexpr uint32_t kCostScale = 256;
 
     class CostCoder {
@@ -144,7 +145,7 @@ namespace bwarp {
         return u & 1 ? -static_cast<int32_t>((u + 1) / 2) : static_cast<int32_t>(u / 2);
     }
 
-    // What a table holds but its symbol rows, which the GPU encoder keeps as counts while choosing it.
+    // A table without its symbol rows, which the GPU encoder handles separately.
     struct TableHead {
         uint32_t contexts;
         uint32_t mantissa;
@@ -159,12 +160,12 @@ namespace bwarp {
         uint16_t lengthQ[kMaxLengthContexts][kMaxLengthCodes];
     };
 
-    // What a table holds: quantized counts, and the ranks derived from them.
+    // A whole table: quantized counts, and the ranks derived from them.
     struct TableData : TableHead {
         uint16_t symbolQ[kMaxContexts][256];  // by rank
     };
 
-    // Ranks by quantized token count, descending, ties by byte.
+    // Ranks the symbols by quantized count, descending, ties by byte.
     BWARP_HOST_DEVICE inline void rankSymbols(TableData& table) {
         uint32_t alphabet = 0;
 
@@ -210,9 +211,10 @@ namespace bwarp {
         RowModels rows[2];          // symbols and lengths
     };
 
-    // Each q as the difference from the previous nonzero one.
+    // Codes a count list. Each value is coded as the difference from the previous nonzero one.
     template <class Coder>
-    BWARP_HOST_DEVICE bool codeMarginal(Coder& coder, MarginalModels& models, uint16_t* q, uint32_t size, uint32_t maxQ) {
+    BWARP_HOST_DEVICE bool codeMarginal(Coder& coder, MarginalModels& models, uint16_t* q, uint32_t size,
+        uint32_t maxQ) {
         int32_t previous = 0;
         uint32_t previousZero = 1;
 
@@ -237,7 +239,7 @@ namespace bwarp {
         return true;
     }
 
-    // One context's q, each relative to its predicted q, predicted(i). Entry skip cannot occur.
+    // Codes a row relative to its prediction, predicted(i). Entry skip cannot occur.
     template <class Coder, class Predicted>
     BWARP_HOST_DEVICE bool codeRow(Coder& coder, RowModels& models, bool& used, uint16_t* q, uint32_t size,
         uint32_t skip, const Predicted& predicted, uint32_t maxQ) {
@@ -288,8 +290,7 @@ namespace bwarp {
         return quantizeCount(1u << kMaxLogSegment, mantissa);
     }
 
-    // Codes the head of a table: K, the count precision, the counts per byte and per length code.
-    // table.lengthCodes must be set.
+    // Codes the head of a table: K, the count precision and the count lists. table.lengthCodes must be set.
     template <class Coder>
     BWARP_HOST_DEVICE bool codeCounts(Coder& coder, TableData& table, TableModels& models) {
         table.contexts = coder.raw(table.contexts - 1, 4) + 1;
@@ -301,7 +302,7 @@ namespace bwarp {
                codeMarginal(coder, models.marginal[1], table.lengthCodeQ, table.lengthCodes, maxQ);
     }
 
-    // What the rows are predicted from: the counts, as if symbol and context were independent.
+    // The counts that the rows are predicted from, as if symbol and context were independent.
     struct Predictor {
         uint64_t rankCount[256];
         uint64_t lengthCount[kMaxLengthCodes];
@@ -347,7 +348,7 @@ namespace bwarp {
         return quantizeCount(static_cast<uint32_t>(predicted), mantissa);
     }
 
-    // The predicted q of entry i in symbol context c, or in length context c.
+    // Returns the predicted q of entry i in symbol or length context c.
     BWARP_HOST_DEVICE inline uint32_t predictQ(const TableData& table, const Predictor& p, bool symbol, uint32_t c,
         uint32_t i) {
         uint64_t total, weight, denominator;
@@ -365,8 +366,7 @@ namespace bwarp {
         return predictCount(total, weight, denominator, table.mantissa);
     }
 
-    // The rows, after codeCounts() and rankSymbols(): each context's counts relative to predicted(symbol, c, i).
-    // A symbol never follows itself in a lane, so symbol context c < K - 1 has no entry c.
+    // Codes the rows relative to predicted(symbol, c, i), after codeCounts() and rankSymbols().
     template <class Coder, class Predicted>
     BWARP_HOST_DEVICE bool codeRows(Coder& coder, TableData& table, TableModels& models, const Predicted& predicted) {
         const uint32_t k = table.contexts, maxQ = maxCountQ(table.mantissa);
@@ -392,7 +392,7 @@ namespace bwarp {
         return true;
     }
 
-    // A whole table, serially. table.lengthCodes must be set.
+    // Codes a whole table serially. table.lengthCodes must be set.
     template <class Coder>
     BWARP_HOST_DEVICE bool codeTable(Coder& coder, TableData& table, TableModels& models, Predictor& predictor) {
         if (!codeCounts(coder, table, models)) {

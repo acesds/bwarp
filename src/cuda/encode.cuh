@@ -1,7 +1,5 @@
 /*
- * encode.cuh - The encoder kernels: choosing and coding each segment's table, then the slices' rANS streams.
- *
- * They match the CPU reference encoder byte for byte.
+ * encode.cuh - The encoder kernels. Their output must match the CPU encoder byte for byte.
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * Copyright (c) 2026 Alex Schumacher
@@ -26,11 +24,8 @@ namespace bwarp::gpu {
         return (p - sliceBegin) % laneBytes(min(n - sliceBegin, 1u << logSlice)) == 0;
     }
 
-    // For each run of slices [first, end), calls start(its rank, laneStart, the previous byte's rank) at its first
-    // byte and finish(its rank, length) at its last, in no particular order, a byte's rank being rank(byte). The
-    // block's threads take 16 bytes each and rank them all before calling, so that the calls' atomics wait on no
-    // loads. A run's end finds its start in the chunk or, through a block-wide max-scan, in an earlier one. bwt is
-    // padded to 16 bytes.
+    // Calls start(rank, laneStart, previousRank), finish(rank, length) for the runs of slices [first, end), unordered.
+    // bwt must be padded to 16 bytes.
     template <class Rank, class Start, class Finish>
     __device__ void forEachRun(const uint8_t* __restrict__ bwt, uint32_t n, int logSlice, uint32_t first, uint32_t end,
         Rank rank, Start start, Finish finish) {
@@ -38,7 +33,7 @@ namespace bwarp::gpu {
         __shared__ typename BlockScan::TempStorage scan;
 
         const uint32_t stop = min(n, end << logSlice);
-        uint32_t carry = 0;  // 1 + the last run start so far
+        uint32_t carry = 0;  // 1 + the position of the last run start, or 0
 
         for (uint32_t base = first << logSlice; base < stop; base += kChooseThreads * 16) {
             const uint32_t at = base + threadIdx.x * 16;
@@ -49,6 +44,7 @@ namespace bwarp::gpu {
                 const uint32_t sliceBegin = at >> logSlice << logSlice;  // a chunk never crosses a slice
                 const uint32_t lb = laneBytes(min(n - sliceBegin, 1u << logSlice));
                 const uint32_t into = (at - sliceBegin) % lb;
+
                 before = at > 0 ? __ldg(bwt + at - 1) : 0;
                 uint32_t previous = before << 24;  // in the top byte
 
@@ -61,7 +57,7 @@ namespace bwarp::gpu {
                     laneStarts |= 1u << k;
                 }
 
-                // A byte differing from the one before, a bit per byte.
+                // Bit k of starts: byte k differs from the byte before it.
 #pragma unroll
                 for (uint32_t j = 0; j < 4; j++) {
                     const uint32_t differs = __vcmpne4(words[j], words[j] << 8 | previous >> 24) & 0x01010101u;
@@ -74,10 +70,11 @@ namespace bwarp::gpu {
 
                 const uint32_t next = at + 16;
                 const bool nextStarts = next >= stop || isLaneStart(next, n, logSlice) ||
-                                        __ldg(bwt + next) != (words[3] >> 24);
+                    __ldg(bwt + next) != (words[3] >> 24);
 
                 // A run ends before a start, or at the last byte.
-                ends = (starts >> 1 | (nextStarts ? 1u << 15 : 0)) & ((stop - at >= 16 ? 1u << 16 : 1u << (stop - at)) - 1);
+                ends = (starts >> 1 | (nextStarts ? 1u << 15 : 0)) &
+                    ((stop - at >= 16 ? 1u << 16 : 1u << (stop - at)) - 1);
 
                 if (stop - at < 16) {
                     ends |= 1u << (stop - at - 1);
@@ -119,7 +116,7 @@ namespace bwarp::gpu {
         }
     }
 
-    constexpr uint32_t kFineContexts = kMaxContexts + 1;  // the previous rank's bucket for K = 16, then lane starts
+    constexpr uint32_t kFineContexts = kMaxContexts + 1;  // the contexts for K = 16, then lane starts
     constexpr uint32_t kContextChoices = 5;               // K = 1, 2, 4, 8, 16
     constexpr uint32_t kMantissaChoices = 2;
     constexpr uint32_t kLengthChoices = 3;                // length contexts 1, 2, 4
@@ -129,26 +126,19 @@ namespace bwarp::gpu {
         uint32_t decisions;
     };
 
-    // codeRow()'s models are independent chains, coded in parts whose costs add up: part 0 is the nonzero flag in
-    // zero context 0 (40% of the entries in text), part 1 the used flag and the other nonzero flags, part 2 + r the
-    // residuals in residual context r.
+    // The parts of codeRow()'s models: two for the flags, then one per residual context (docs/internals.md, "Encoder").
     constexpr uint32_t kZeroParts = 2;
     constexpr uint32_t kRowParts = kZeroParts + kResidualContexts;
 
-    // A part's probabilities, held by a warp a lane each: in parts 0 and 1, lane z has nonzero[z] and lane 0 of part
-    // 1 also used; in part 2 + r, lane k < 16 has residual[r].length[k] and lane 16 + k residual[r].top[k]. Each sees
-    // the bits codeRow() codes with it in the same order, so the integer costs add up to the same sums. bits and
-    // decisions are the lane's share.
     static_assert(kZeroContexts == 32 && 2 * kMaxUintBits == 32);
 
     struct LaneCells {
         uint32_t p = kProbScale / 2;
-        uint32_t used = kProbScale / 2;  // part 1, lane 0; costMarginal(): nonzero[lane], lanes 0 and 1
+        uint32_t used = kProbScale / 2;  // the used flag in lane 0 of part 1; in costMarginal(), nonzero[lane]
         uint32_t bits = 0;
         uint32_t decisions = 0;
 
-        // Codes b with prob in the active lanes, without branching: the warp's steps form one chain whichever lanes
-        // are active, so each is kept short. Idle lanes read cost[0], so that a step loads at most two lines.
+        // Codes b with prob in the active lanes, without branching.
         __device__ void code(const uint32_t* __restrict__ cost, uint32_t& prob, bool active, uint32_t b) {
             const uint32_t c = __ldg(cost + (active ? (b ? kProbScale - prob : prob) : 0));
 
@@ -157,12 +147,10 @@ namespace bwarp::gpu {
             prob = active ? adaptProbability(prob, b) : prob;
         }
 
-        // codeUint(v) on UintModels a lane each, as in part 2 + r: length[k] for k up to v + 1's bit length (below
-        // 15), top[that k], then raw bits (lane 0).
+        // Codes v as codeUint() does, with a residual part's probabilities.
         __device__ void codeUint(const uint32_t* __restrict__ cost, uint32_t v, uint32_t lane) {
             const uint32_t u = v + 1, length = floorLog2(u);
             const uint32_t k = min(length, kMaxUintBits - 1), cell = lane % kMaxUintBits;
-
             const uint32_t raw = lane == 0 && k > 1 ? k - 1 : 0;
 
             code(cost, p, lane < kMaxUintBits ? cell < kMaxUintBits - 1 && cell <= length : k >= 1 && cell == k,
@@ -192,17 +180,17 @@ namespace bwarp::gpu {
                 }
             } else {
                 UintModels& values = models.residual[part - kZeroParts];
-                (lane < kMaxUintBits ? values.length[lane] : values.top[lane - kMaxUintBits]).p = static_cast<uint16_t>(p);
+                (lane < kMaxUintBits ? values.length[lane] : values.top[lane - kMaxUintBits]).p =
+                    static_cast<uint16_t>(p);
             }
         }
     };
 
-    // A row's q held as an array.
     __device__ __forceinline__ auto arrayQ(const uint16_t* q) {
         return [q](uint32_t i) { return uint32_t(q[i]); };
     }
 
-    // codeRow()'s cost in one part, by a warp. q(i): the row's entry i.
+    // Adds up the cost of one part of a row, as codeRow() codes it. q(i) is entry i.
     template <class Q>
     __device__ void costRowPart(LaneCells& cells, const uint32_t* __restrict__ cost, bool used, Q q,
         const uint8_t* predicted, uint32_t size, uint32_t skip, uint32_t part, uint32_t lane) {
@@ -212,8 +200,7 @@ namespace bwarp::gpu {
             return;
         }
 
-        // 32 entries at a time, lane j reading entry j, then the part's own in order: in parts 0 and 1, each to the
-        // lane of its zero context.
+        // Each lane reads one of 32 entries, then passes it to the lane that holds its probability.
         for (uint32_t at = 0; at < size; at += 32) {
             const uint32_t i = at + lane;
             const bool valid = i < size && i != skip;
@@ -225,7 +212,8 @@ namespace bwarp::gpu {
 
                 for (uint32_t matches = __ballot_sync(~0u, match); matches != 0; matches &= matches - 1) {
                     const uint32_t from = __ffs(matches) - 1;
-                    cells.code(cost, cells.p, lane == __shfl_sync(~0u, zeroContext, from), __shfl_sync(~0u, qi, from) != 0);
+                    cells.code(cost, cells.p, lane == __shfl_sync(~0u, zeroContext, from),
+                        __shfl_sync(~0u, qi, from) != 0);
                 }
             } else {
                 const int32_t base = static_cast<int32_t>(pq > 1 ? pq : 1);
@@ -240,13 +228,13 @@ namespace bwarp::gpu {
         }
     }
 
-    // codeMarginal()'s cost, by a warp: lanes 0 and 1 hold nonzero[0] and [1], the lanes the value models.
+    // Adds up the cost of a count list, as codeMarginal() codes it.
     __device__ void costMarginal(LaneCells& cells, const uint32_t* __restrict__ cost, const uint16_t* q, uint32_t size,
         uint32_t lane) {
         int32_t previous = 0;     // the last nonzero q so far
         uint32_t previousZero = 1;
 
-        // 32 entries at a time, lane j reading entry j and finding what comes before it in the earlier lanes.
+        // Each lane reads one of 32 entries and finds the nonzero entry before it.
         for (uint32_t at = 0; at < size; at += 32) {
             const uint32_t count = min(32u, size - at);
             const uint32_t qi = lane < count ? q[at + lane] : 0;
@@ -255,7 +243,7 @@ namespace bwarp::gpu {
             const int32_t base = static_cast<int32_t>(__shfl_sync(~0u, qi, before ? 31 - __clz(before) : 0));
             const uint32_t v = zigzag(int32_t(qi) - (before ? base : previous));
 
-            // Each nonzero flag to lane 0 or 1, by the one before; then the values.
+            // The flags go to lanes 0 and 1, then the values to all lanes.
             for (uint32_t j = 0; j < count; j++) {
                 cells.code(cost, cells.used, lane == __shfl_sync(~0u, zeroBefore, j), (nonzeros >> j) & 1);
             }
@@ -269,9 +257,7 @@ namespace bwarp::gpu {
         }
     }
 
-    // Per fine context c and rank, the tokens in contexts c and above; the last row stays zero. Packed, ranks r and
-    // r + 128 share a word, r in the low half: exact while no rank has 2^16 tokens in a segment, so for segments of
-    // up to 2^16 bytes (a slice's lanes are longer than a byte, so not every byte can start a run).
+    // The tokens per rank in fine contexts c and above. Packed: 16-bit counts, for segments of up to 2^16 bytes.
     template <bool Packed>
     struct SuffixCounts {
         static constexpr uint32_t kWords = Packed ? 128 : 256;
@@ -288,15 +274,12 @@ namespace bwarp::gpu {
             return Packed ? (words[c][r % 128] >> (r / 128 * 16)) & 0xffff : words[c][r];
         }
 
-        // Tokens in contexts [c, d).
         __device__ __forceinline__ uint32_t tokens(uint32_t c, uint32_t d, uint32_t r) const {
             return get(c, r) - get(d, r);
         }
     };
 
-    // Rows c < K - 1 are the same for every K, so they are coded once, in order, and each K adds its last row: the
-    // merged contexts K - 1 and above. Likewise for length rows. Arrays by K are indexed by log2 K, by length
-    // context count by its log2. The shared symbol rows' q are not kept but quantized from suffix when needed.
+    // What chooseTables() shares between the choices of K. Arrays by K or length context count are indexed by its log2.
     template <bool Packed>
     struct ChooseShared {
         uint32_t tokens[256];  // per byte
@@ -309,7 +292,6 @@ namespace bwarp::gpu {
         uint16_t mergedLengthQ[kLengthChoices][kMaxLengthCodes];
         bool mergedUsed[kContextChoices];
         bool mergedLengthUsed[kLengthChoices];
-        // The predictor's counts: per rank and per length code, and the merged rows' context tokens.
         uint32_t rankCount[256];
         uint32_t lengthCount[kMaxLengthCodes];
         uint64_t rankTokens;
@@ -320,22 +302,21 @@ namespace bwarp::gpu {
         uint8_t lengthPredicted[kMaxLengthContexts - 1][kMaxLengthCodes];
         uint8_t mergedPredicted[kContextChoices][256];
         uint8_t mergedLengthPredicted[kLengthChoices][kMaxLengthCodes];
-        // What the stream's tokens cost with each row's frequencies.
         uint64_t rowBits[kMaxContexts - 1];
         uint64_t lengthRowBits[kMaxLengthContexts - 1];
         uint64_t mergedBits[kContextChoices];
         uint64_t mergedLengthBits[kLengthChoices];
-        // What coding the rows costs: the shared ones before each K's last row, and that row.
+        // The table cost of the shared rows before each K's last row, and of that last row.
         RowCost prefix[kRowParts][kContextChoices];
         RowCost lengthPrefix[kRowParts][kLengthChoices];
         RowCost merged[kContextChoices];
         RowCost mergedLength[kLengthChoices];
         RowCost counts;  // K, m and the count lists
         uint32_t alphabet;
-        uint32_t winner;  // log2 K of this m's best so far, or UINT32_MAX
+        uint32_t winner;  // log2 of the best K for this m, or UINT32_MAX
         TableHead table;  // with the shared length rows
-        __align__(16) uint8_t snapshots[sizeof(RowModels) * (kContextChoices + kLengthChoices)];  // the models before
-                                                                                                    // each last row
+        // the models before each last row
+        __align__(16) uint8_t snapshots[sizeof(RowModels) * (kContextChoices + kLengthChoices)];
     };
 
     __device__ __forceinline__ uint64_t warpSum(uint64_t v) {
@@ -346,9 +327,7 @@ namespace bwarp::gpu {
         return v;
     }
 
-    // The stream cost of a row of size entries with count(i) tokens, coded with the frequencies of its q(i), by a
-    // warp: normalizeFrequencies() with lane j holding entries j, j + 32, ... The rounding error goes to the largest
-    // frequency, the first of equals, as there. The cost in every lane.
+    // Returns, in every lane, the stream cost of a row with count(i) tokens, coded with the frequencies of its q(i).
     template <class Q, class Count>
     __device__ uint64_t streamBits(Q q, uint32_t size, bool used, Count count, uint32_t m,
         const uint32_t* __restrict__ cost, uint32_t lane) {
@@ -387,7 +366,7 @@ namespace bwarp::gpu {
         int32_t diff = static_cast<int32_t>(kProbScale) - __reduce_add_sync(~0u, static_cast<uint32_t>(share));
 
         while (diff != 0) {
-            // The largest frequency, then the lowest index, as a key: frequency above, 255 - index below.
+            // Sorts by frequency, then by lowest index.
             uint32_t key = 0;
 
 #pragma unroll
@@ -426,7 +405,6 @@ namespace bwarp::gpu {
         return warpSum(bits);
     }
 
-    // The predicted q of every row entry, as codeRows() asks for them.
     __device__ void predictRows(const TableData& table, const Predictor& predictor, uint8_t* predicted, uint32_t thread,
         uint32_t threads) {
         const uint32_t k = table.contexts, kl = lengthContexts(k);
@@ -446,9 +424,7 @@ namespace bwarp::gpu {
         return predicted[symbol ? c * 256 + i : kSymbolEntries + c * kMaxLengthCodes + i];
     }
 
-    // A block per segment: chooseModel() of the CPU encoder. Leaves the winner in tables[g] and the number of its
-    // table's decisions in decisions[g]. cost: encodingCosts(). Packed: segments of at most 2^16 bytes, which
-    // leaves room for three blocks per SM.
+    // Chooses a segment's table per block, as chooseModel() does, and counts its decisions. cost: encodingCosts().
     template <bool Packed>
     __global__ void __launch_bounds__(kChooseThreads, Packed ? 3 : 2) chooseTables(const uint8_t* __restrict__ bwt,
         uint32_t n, int logSegment, int logSlice, uint32_t maxContexts, const uint32_t* __restrict__ cost,
@@ -457,6 +433,7 @@ namespace bwarp::gpu {
         __shared__ ChooseShared<Packed> s;
 
         TableHead& table = s.table;
+
         const uint32_t g = blockIdx.x, tid = threadIdx.x;
         const uint32_t slices = (n + (1u << logSlice) - 1) >> logSlice;
         const uint32_t first = g << (logSegment - logSlice);
@@ -478,7 +455,7 @@ namespace bwarp::gpu {
             [&](uint32_t byte, bool, uint32_t) { atomicAdd(&s.tokens[byte], 1u); },
             [&](uint32_t, uint32_t length) { atomicAdd(&s.lengthTotal[lengthCode(length).code], 1u); });
 
-        uint32_t choices = 0;  // the K tried: 1, 2, ... up to maxContexts
+        uint32_t choices = 0;  // how many K to try: 1, 2, 4, ... up to maxContexts
 
         while (choices < kContextChoices && (1u << choices) <= maxContexts) {
             choices++;
@@ -510,7 +487,7 @@ namespace bwarp::gpu {
 
             __syncthreads();
 
-            // Ranks as rankSymbols(): by q, descending, ties by byte.
+            // Same order as rankSymbols(): by q, descending, ties by byte.
             for (uint32_t b = tid; b < 256; b += kChooseThreads) {
                 const uint16_t q = s.byteQ[b];
 
@@ -542,7 +519,7 @@ namespace bwarp::gpu {
 
             __syncthreads();
 
-            // Packed, both halves at once: neither carries.
+            // Adds both packed halves at once, as neither can overflow.
             for (uint32_t w = tid; w < Suffix::kWords; w += kChooseThreads) {
                 for (uint32_t c = kFineContexts - 1, sum = 0; c != UINT32_MAX; c--) {
                     sum += s.suffix.words[c][w];
@@ -573,7 +550,6 @@ namespace bwarp::gpu {
                 s.lengthCount[l] = dequantizeCount(q, m);
             }
 
-            // Quantized tokens of shared symbol row c, by rank; tokens in length contexts [c, d).
             const auto fineQ = [m](uint32_t c) {
                 return [c, m](uint32_t i) { return quantizeCount(s.suffix.tokens(c, c + 1, i), m); };
             };
@@ -615,7 +591,6 @@ namespace bwarp::gpu {
 
             __syncthreads();
 
-            // A thread per row's used flag, then per sum of counts.
             if (uint32_t job = tid; job < fineRows) {
                 bool used = false;
 
@@ -649,14 +624,13 @@ namespace bwarp::gpu {
 
                 s.mergedLengthUsed[job] = used;
             } else if ((job -= lengthChoices) < choices + lengthChoices + 2) {
-                // Ranks from (1 << job) - 1 up, for merged rows; all of them, then the length codes.
                 const bool merged = job < choices + lengthChoices;
                 const uint32_t from = job < choices ? (1u << job) - 1 : merged ? (1u << (job - choices)) - 1 : 0;
                 const uint32_t* count = job == choices + lengthChoices + 1 ? s.lengthCount : s.rankCount;
                 uint64_t sum = 0;
 
-                for (uint32_t r = from, size = merged || job == choices + lengthChoices ? 256 : kMaxLengthCodes; r < size;
-                     r++) {
+                for (uint32_t r = from, size = merged || job == choices + lengthChoices ? 256 : kMaxLengthCodes;
+                     r < size; r++) {
                     sum += count[r];
                 }
 
@@ -673,37 +647,35 @@ namespace bwarp::gpu {
 
             __syncthreads();
 
-            // The predicted q, as predictQ(): a shared row c has only its own rank's tokens, and leaves them out of
-            // the denominator.
+            // Same as predictQ(). A shared row's own rank is left out of the denominator.
             for (uint32_t e = tid; e < fineRows * alphabet; e += kChooseThreads) {
                 const uint32_t c = e / alphabet, i = e % alphabet;
-                s.predicted[c][i] =
-                    static_cast<uint8_t>(predictCount(s.rankCount[c], s.rankCount[i], s.rankTokens - s.rankCount[c], m));
+                s.predicted[c][i] = static_cast<uint8_t>(predictCount(s.rankCount[c], s.rankCount[i],
+                    s.rankTokens - s.rankCount[c], m));
             }
 
             for (uint32_t e = tid; e < choices * alphabet; e += kChooseThreads) {
                 const uint32_t ki = e / alphabet, i = e % alphabet;
-                s.mergedPredicted[ki][i] =
-                    static_cast<uint8_t>(predictCount(s.mergedTokens[ki], s.rankCount[i], s.rankTokens, m));
+                s.mergedPredicted[ki][i] = static_cast<uint8_t>(predictCount(s.mergedTokens[ki], s.rankCount[i],
+                    s.rankTokens, m));
             }
 
             for (uint32_t e = tid; e < fineLengthRows * lengthCodes; e += kChooseThreads) {
                 const uint32_t c = e / lengthCodes, l = e % lengthCodes;
-                s.lengthPredicted[c][l] =
-                    static_cast<uint8_t>(predictCount(s.rankCount[c], s.lengthCount[l], s.lengthTokens, m));
+                s.lengthPredicted[c][l] = static_cast<uint8_t>(predictCount(s.rankCount[c], s.lengthCount[l],
+                    s.lengthTokens, m));
             }
 
             for (uint32_t e = tid; e < lengthChoices * lengthCodes; e += kChooseThreads) {
                 const uint32_t li = e / lengthCodes, l = e % lengthCodes;
-                s.mergedLengthPredicted[li][l] =
-                    static_cast<uint8_t>(predictCount(s.mergedLengthTokens[li], s.lengthCount[l], s.lengthTokens, m));
+                s.mergedLengthPredicted[li][l] = static_cast<uint8_t>(predictCount(s.mergedLengthTokens[li],
+                    s.lengthCount[l], s.lengthTokens, m));
             }
 
             __syncthreads();
 
             RowModels* snapshots = reinterpret_cast<RowModels*>(s.snapshots);
 
-            // The stream cost of row job, by a warp: the shared rows, the merged ones, then the same for lengths.
             const auto costStream = [&](uint32_t job, uint32_t lane) {
                 uint64_t* to;
                 uint64_t bits;
@@ -735,12 +707,11 @@ namespace bwarp::gpu {
             };
             const uint32_t streamJobs = fineRows + choices + fineLengthRows + lengthChoices;
 
-            // Part part of last row row, from its snapshot, by a warp: symbols for K = 2^row, then lengths.
             const auto costMerged = [&](uint32_t row, uint32_t part, uint32_t lane) {
                 const bool symbol = row < choices;
                 const uint32_t ki = symbol ? row : row - choices;
-                LaneCells cells;
 
+                LaneCells cells;
                 cells.load(snapshots[symbol ? ki : kContextChoices + ki], part, lane);
 
                 if (symbol) {
@@ -761,9 +732,7 @@ namespace bwarp::gpu {
                 }
             };
 
-            // The serial parts: warp p codes part p of the shared rows, the symbol rows, then the length rows. The
-            // residual parts' warps, done sooner, then code their parts of the last rows and cost the streams, and
-            // the last one also codes the counts.
+            // Each warp codes one part of the shared rows. The residual warps finish early and do the rest.
             static_assert(kChooseThreads / 32 == kRowParts);
 
             if (const uint32_t part = tid / 32, lane = tid % 32; part < kRowParts) {
@@ -809,7 +778,6 @@ namespace bwarp::gpu {
                 }
 
                 if (part == kRowParts - 1) {
-                    // codeCounts(): K in 4 raw bits, m in 2, then the counts of bytes and of length codes.
                     LaneCells bytes, lengthTotals;
 
                     costMarginal(bytes, cost, table.byteQ, 256, lane);
@@ -823,14 +791,14 @@ namespace bwarp::gpu {
                     }
                 }
 
-                for (uint32_t job = part - kZeroParts; part >= kZeroParts && job < streamJobs; job += kResidualContexts) {
+                for (uint32_t job = part - kZeroParts; part >= kZeroParts && job < streamJobs;
+                    job += kResidualContexts) {
                     costStream(job, lane);
                 }
             }
 
             __syncthreads();
 
-            // The zero parts of each last row, a warp per row and part.
             for (uint32_t job = tid / 32, lane = tid % 32; job < (choices + lengthChoices) * kZeroParts;
                  job += kChooseThreads / 32) {
                 costMerged(job / kZeroParts, job % kZeroParts, lane);
@@ -842,10 +810,12 @@ namespace bwarp::gpu {
                 s.winner = UINT32_MAX;
 
                 for (uint32_t ki = 0; ki < choices; ki++) {
-                    const uint32_t k = 1u << ki, kl = lengthContexts(k), li = ki < lengthChoices ? ki : lengthChoices - 1;
+                    const uint32_t k = 1u << ki, kl = lengthContexts(k),
+                        li = ki < lengthChoices ? ki : lengthChoices - 1;
                     const uint32_t index = ki * kMantissaChoices + m;
+
                     uint64_t bits = s.counts.bits + s.merged[ki].bits + s.mergedLength[li].bits + s.mergedBits[ki] +
-                                    s.mergedLengthBits[li];
+                        s.mergedLengthBits[li];
                     uint32_t decisions = s.counts.decisions + s.merged[ki].decisions + s.mergedLength[li].decisions;
 
                     for (uint32_t part = 0; part < kRowParts; part++) {
@@ -861,7 +831,7 @@ namespace bwarp::gpu {
                         bits += s.lengthRowBits[c];
                     }
 
-                    // The CPU tries K outermost, so the first of equals is the one of lowest index.
+                    // On equal costs the lowest index wins, as on the CPU.
                     if (bits < bestBits || (bits == bestBits && index < bestIndex)) {
                         bestBits = bits;
                         bestIndex = index;
@@ -887,7 +857,6 @@ namespace bwarp::gpu {
 
                 __syncthreads();
 
-                // The symbol rows: the shared ones quantized from the counts, then the merged last one.
                 for (uint32_t e = tid; e < k * alphabet; e += kChooseThreads) {
                     const uint32_t c = e / alphabet, r = e % alphabet;
                     out.symbolQ[c][r] = c < k - 1 ? static_cast<uint16_t>(fineQ(c)(r)) : s.mergedQ[ki][r];
@@ -910,9 +879,9 @@ namespace bwarp::gpu {
         }
     }
 
-    constexpr uint32_t kReservedOps = 4096;  // per table, in the memory the host reserves for them: typically enough
+    constexpr uint32_t kReservedOps = 4096;
 
-    // Records a table's decisions as rANS ops, freq | cum << 16, the way TableWriter does.
+    // Records a table's decisions as rANS operations: freq | cum << 16.
     struct OpRecorder {
         uint32_t* ops;
         uint32_t count = 0;
@@ -936,8 +905,7 @@ namespace bwarp::gpu {
         }
     };
 
-    // A warp per segment: codes tables[g] into the ops at opOffsets[g], then encodes them backwards into the 16-bit
-    // words that end where the next segment's ops start. words[g]: how many, states[g]: the final state.
+    // Encodes a table per warp into words that end where the next segment's ops start.
     __global__ void __launch_bounds__(kTableWarps * 32) encodeTables(TableData* tables, uint32_t segments,
         const uint64_t* opOffsets, uint32_t* ops, uint16_t* words, uint32_t* wordCounts, uint32_t* states) {
         __shared__ __align__(16) uint8_t modelBytes[kTableWarps][sizeof(TableModels)];
@@ -979,9 +947,8 @@ namespace bwarp::gpu {
 
         __syncwarp();
 
-        // The warp encodes the ops backwards, every lane alike: each batch of 32 is loaded a batch ahead and handed
-        // around by shuffles, and lane 0 stores the words. Each lane divides by its op's freq ahead, as a
-        // multiplication by ceil(2^64 / freq): exact, the state being below 2^32 and freq at most 2^11.
+        // Encode backwards. Each batch of 32 is loaded one batch ahead, and lane 0 stores the words.
+        // Dividing by freq is done by multiplying by ceil(2^64 / freq), which is exact here.
         const uint32_t total = __shfl_sync(~0u, recorder.count, 0);
         const uint32_t* const op = ops + opOffsets[g];
         uint16_t* const end = words + opOffsets[g + 1];
@@ -1001,7 +968,7 @@ namespace bwarp::gpu {
                 const uint32_t outLimit = __shfl_sync(~0u, limit, t);
                 const uint64_t m = __shfl_sync(~0u, inverse, t);
 
-                if (x > outLimit) {  // ransNeedsOutput()
+                if (x > outLimit) {
                     if (lane == 0) {
                         end[-1 - int64_t(count)] = static_cast<uint16_t>(x);
                     }
@@ -1010,7 +977,6 @@ namespace bwarp::gpu {
                     x >>= 16;
                 }
 
-                // ransEncode()
                 const uint32_t opFreq = f & 0xffff;
                 const uint32_t q = opFreq > 1 ? static_cast<uint32_t>(__umul64hi(x, m)) : x;
                 x = (q << kProbBits) + (x - q * opFreq) + (f >> 16);
@@ -1027,7 +993,7 @@ namespace bwarp::gpu {
         *reinterpret_cast<uint16_t*>(p) = static_cast<uint16_t>(v);  // every offset is even
     }
 
-    // A block per segment: the final state, then the words, at tableOffsets[g].
+    // Writes each table to tableOffsets[g]: the final state, then the words.
     __global__ void placeTables(const uint16_t* words, const uint64_t* opOffsets, const uint32_t* wordCounts,
         const uint32_t* states, const uint64_t* tableOffsets, uint8_t* out) {
         const uint32_t g = blockIdx.x, count = wordCounts[g];
@@ -1046,21 +1012,104 @@ namespace bwarp::gpu {
 
     constexpr uint32_t kEncodeWarps = 4;  // slices per block of the stream encoder
 
-    // Where encodeSlices() puts the streams. Into scratch, slice s's words end at (s + 1) * capacity and those beyond
-    // capacity are dropped, its final states go to states[32 s + lane], and words[s] counts all its words; the
-    // tokens add up in tokens. Into out, given words[s], the stream goes to offsets[s].
+    // Reads a lane's runs from its end to its start. Loads 16 bytes at a time and keeps them in registers.
+    struct RunReader {
+        const uint8_t* bwt;  // padded to 16 bytes
+        uint32_t begin;      // of the lane
+        uint32_t base = UINT32_MAX;
+        uint64_t low = 0, high = 0;  // the 16 bytes at base
+
+        __device__ RunReader(const uint8_t* bwt, uint32_t begin) : bwt(bwt), begin(begin) {}
+
+        __device__ __forceinline__ void load(uint32_t p) {
+            if ((p & ~15u) != base) {
+                base = p & ~15u;
+                const uint4 v = __ldg(reinterpret_cast<const uint4*>(bwt + base));
+                low = uint64_t(v.y) << 32 | v.x;
+                high = uint64_t(v.w) << 32 | v.z;
+            }
+        }
+
+        // Returns byte p, which must be among the loaded ones.
+        __device__ __forceinline__ uint32_t byteAt(uint32_t p) const {
+            return static_cast<uint32_t>((p & 8 ? high : low) >> (8 * (p & 7))) & 255;
+        }
+
+        // Returns the number of runs in the lane, which ends at end.
+        __device__ uint32_t countRuns(uint32_t end) {
+            if (begin >= end) {
+                return 0;
+            }
+
+            uint32_t count = 1;
+            uint64_t previous = 0;
+
+            for (uint32_t at = begin & ~15u; at < end; at += 16) {
+                load(at);
+
+                // Bit 8 k + 7 is set if byte k differs from the byte before it.
+                const auto differs = [](uint64_t v, uint64_t before) {
+                    const uint64_t x = v ^ (v << 8 | before >> 56);
+                    return (((x & 0x7f7f7f7f7f7f7f7full) + 0x7f7f7f7f7f7f7f7full) | x) & 0x8080808080808080ull;
+                };
+                uint64_t lowStarts = differs(low, previous), highStarts = differs(high, low);
+
+                // The lane's first byte is already counted.
+                if (at <= begin) {
+                    const uint32_t skip = begin - at + 1;
+                    lowStarts &= ~lowBytes(skip);
+                    highStarts &= ~highBytes(skip);
+                }
+
+                if (end - at < 16) {
+                    lowStarts &= lowBytes(end - at);
+                    highStarts &= highBytes(end - at);
+                }
+
+                count += __popcll(lowStarts) + __popcll(highStarts);
+                previous = high;
+            }
+
+            return count;
+        }
+
+        // Returns the start of the run that ends before end, and loads the byte before it, if any.
+        __device__ uint32_t runStart(uint32_t end, uint32_t byte) {
+            const uint64_t pattern = byte * 0x0101010101010101ull;
+
+            for (uint32_t p = end - 1; p > begin; p = base) {
+                load(p - 1);
+
+                const uint32_t size = p - base;
+                const uint64_t highDiffers = (high ^ pattern) & highBytes(size);
+                const uint64_t differs = highDiffers ? highDiffers : (low ^ pattern) & lowBytes(size);
+
+                if (differs) {
+                    const uint32_t start = base + (highDiffers ? 8 : 0) + (63 - __clzll(differs)) / 8 + 1;
+                    return max(start, begin);
+                }
+
+                if (base <= begin) {
+                    break;
+                }
+            }
+
+            return begin;
+        }
+    };
+
+    // Where encodeSlices() puts slice s's stream: first into scratch, then into out once the offsets are known.
     struct SliceOutput {
-        uint32_t* words;
-        uint16_t* scratch;
+        uint32_t* words;             // per slice, how many, including those dropped beyond capacity
+        uint16_t* scratch;           // slice s's words end at (s + 1) * capacity
         uint32_t capacity;
-        uint32_t* states;
-        unsigned long long* tokens;
-        const uint64_t* offsets;
+        uint32_t* states;            // the final ones, at 32 s + lane
+        unsigned long long* tokens;  // the total over all slices
+        const uint64_t* offsets;     // per slice, its stream's place in out
         uint8_t* out;
     };
 
-    // A warp per slice, as encodeSlice(): lanes walk their runs backwards over the decoder's (step, op, lane) order;
-    // the words a step's lanes push go out in descending lane order. Into out with kWrite, else into scratch.
+    // Encodes a slice per warp, as encodeSlice() does: into out with kWrite, else into scratch.
     template <bool kWrite>
     __global__ void __launch_bounds__(kEncodeWarps * 32) encodeSlices(const uint8_t* __restrict__ bwt, uint32_t n,
         uint32_t slices, int logSegment, int logSlice, const TableData* __restrict__ tables,
@@ -1079,34 +1128,38 @@ namespace bwarp::gpu {
         const DeviceTable& code = codes[g];
         const uint32_t k = table.contexts, kl = lengthContexts(k);
 
-        uint32_t count = laneEnd > laneBegin;
-
-        for (uint32_t p = laneBegin + 1; p < laneEnd; p++) {
-            count += __ldg(bwt + p) != __ldg(bwt + p - 1);
-        }
-
+        RunReader reader(bwt, laneBegin);
+        const uint32_t count = reader.countRuns(laneEnd);
         const uint32_t steps = __reduce_max_sync(~0u, count);
         uint8_t* const stream = kWrite ? to.out + to.offsets[sl] : nullptr;
         const uint32_t total = kWrite ? to.words[sl] : 0;
         uint16_t* const scratchEnd = kWrite ? nullptr : to.scratch + size_t(sl + 1) * to.capacity;
         uint32_t x = kRansLow, pos = laneEnd, pushed = 0;
+        uint32_t byte = 0, nextRank = 0;  // of the run that ends at pos
+
+        if (count > 0) {
+            reader.load(laneEnd - 1);
+            byte = reader.byteAt(laneEnd - 1);
+            nextRank = table.rankOf[byte];
+        }
 
         for (uint32_t t = steps; t-- > 0;) {
             const bool active = t < count;
             uint32_t rank = 0, context = 0, length = 0;
 
             if (active) {
-                const uint8_t byte = __ldg(bwt + pos - 1);
-                uint32_t start = pos - 1;
+                const uint32_t start = reader.runStart(pos, byte);
 
-                while (start > laneBegin && __ldg(bwt + start - 1) == byte) {
-                    start--;
-                }
-
-                rank = table.rankOf[byte];
-                context = start == laneBegin ? k - 1 : contextOf(table.rankOf[__ldg(bwt + start - 1)], k);
+                rank = nextRank;
+                context = k - 1;
                 length = pos - start;
                 pos = start;
+
+                if (start > laneBegin) {
+                    byte = reader.byteAt(start - 1);
+                    nextRank = table.rankOf[byte];
+                    context = contextOf(nextRank, k);
+                }
             }
 
             const LengthCode lc = lengthCode(active ? length : 1);
@@ -1165,7 +1218,6 @@ namespace bwarp::gpu {
         }
     }
 
-    // A block per slice: moves a stream encodeSlices() put into scratch whole to offsets[s].
     __global__ void placeSlices(SliceOutput to) {
         const uint32_t sl = blockIdx.x, total = to.words[sl];
         uint8_t* const stream = to.out + to.offsets[sl];

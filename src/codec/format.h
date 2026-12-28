@@ -23,7 +23,6 @@
 #endif
 
 namespace bwarp {
-    // Block header
     constexpr uint32_t kMagic = 0x50525742;  // "BWRP"
     constexpr uint8_t kVersion = 0;
     constexpr uint8_t kTransformBwt = 0;
@@ -41,7 +40,6 @@ namespace bwarp {
     constexpr int kMinLogSample = 8;
     constexpr int kMaxLogSample = 31;
 
-    // rANS
     constexpr int kProbBits = 11;
     constexpr uint32_t kProbScale = 1u << kProbBits;
     constexpr uint32_t kRansLow = 1u << 16;  // states stay in [kRansLow, 2^32); I/O in 16-bit words
@@ -58,7 +56,7 @@ namespace bwarp {
 #endif
     }
 
-    // The rows of text positions j * 2^logSample, j >= 1, where the inverse BWT's chains start.
+    // Returns the number of sample rows, where the inverse BWT's chains start.
     BWARP_HD uint32_t sampleCount(uint32_t n, int logSample) {
         return n == 0 ? 0 : (n - 1) >> logSample;
     }
@@ -97,14 +95,11 @@ namespace bwarp {
         return (2 | ((code - kDirectLengths) & 1)) << (lg - 1);
     }
 
-    // Number of length codes for slices of 2^logSlice bytes.
     BWARP_HD uint32_t lengthCodeCount(int logSlice) {
         return lengthCode(laneBytes(1u << logSlice)).code + 1;
     }
 
-    // Symbols are coded as their rank in the segment's alphabet. A rank's context is the rank, capped at the last
-    // context. A symbol is coded in the context of the previous run's symbol in the same lane, or in the last context
-    // at the lane's start; a run length in that of its own symbol.
+    // The context that a symbol of this rank gives (docs/format.md, "Contexts"): the rank, capped at the last context.
     BWARP_HD uint32_t contextOf(uint32_t rank, uint32_t contexts) {
         return rank < contexts - 1 ? rank : contexts - 1;
     }
@@ -122,7 +117,7 @@ namespace bwarp {
         return contexts < kMaxLengthContexts ? contexts : kMaxLengthContexts;
     }
 
-    // Before encoding with freq, x must be below this, or a 16-bit word goes out first.
+    // Returns whether a 16-bit word must be written before encoding with freq.
     BWARP_HD bool ransNeedsOutput(uint32_t x, uint32_t freq) {
         return x >= ((static_cast<uint64_t>(kRansLow >> kProbBits) << 16) * freq);
     }
@@ -156,16 +151,14 @@ namespace bwarp {
         return (((q & ((1u << mantissa) - 1)) | (1u << mantissa)) << shift) + ((1u << shift) >> 1);
     }
 
-    // The table coder's adaptive binary decisions.
-    // p is the probability of a 0 bit, in units of 2^-kProbBits.
+    // How fast the table coder adapts. A probability p is that of a 0 bit, in units of 2^-kProbBits.
     constexpr uint32_t kAdaptShift = 3;
 
     BWARP_HD uint32_t adaptProbability(uint32_t p, uint32_t bit) {
         return bit ? p - (p >> kAdaptShift) : p + ((kProbScale - p) >> kAdaptShift);
     }
 
-    // Scales counts[0, size), summing to more than 0, to frequencies summing to kProbScale.
-    // Every nonzero count gets a nonzero frequency; the rounding error goes to the largest ones.
+    // Scales counts[0, size), not all zero, to frequencies summing to kProbScale, at least 1 per nonzero count.
     BWARP_HD void normalizeFrequencies(const uint32_t* counts, uint32_t size, uint32_t* freqs) {
         uint64_t total = 0;
 

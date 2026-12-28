@@ -41,8 +41,7 @@ namespace {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     }
 
-    // Transfers through two pinned chunks, double-buffered. Cheaper than pinning the caller's buffers,
-    // which costs about 36 ms/GB to register and 11 ms/GB to unregister.
+    // Transfers through two pinned chunks, double-buffered, which is cheaper than pinning the caller's buffers.
     class Staging {
      public:
         Staging() : m_chunk(gpusa::tuning().stagingBytes) {}
@@ -57,7 +56,7 @@ namespace {
             for (int i = 0; i < 2; i++) {
                 if (cudaMallocHost(&m_buffer[i], m_chunk) != cudaSuccess ||
                     cudaEventCreateWithFlags(&m_done[i], cudaEventDisableTiming) != cudaSuccess) {
-                    cudaGetLastError();  // clear it
+                    cudaGetLastError();
                     release();
                     return false;
                 }
@@ -70,7 +69,7 @@ namespace {
             cudaPointerAttributes attributes;
 
             if (cudaPointerGetAttributes(&attributes, host) != cudaSuccess) {
-                cudaGetLastError();  // clear it
+                cudaGetLastError();
                 return false;
             }
 
@@ -81,7 +80,7 @@ namespace {
             return m_buffer[1] != nullptr;
         }
 
-        // Ordered on the default stream: later kernels see the data without a sync.
+        // Later kernels on the default stream see the data without a sync.
         cudaError_t upload(void* device, const void* host, size_t bytes) {
             if (!pinned() || isPinned(host)) {
                 return cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice);
@@ -91,7 +90,7 @@ namespace {
                 const size_t length = std::min(m_chunk, bytes - offset);
                 const int b = static_cast<int>(k & 1);
 
-                GPUSA_TRY(cudaEventSynchronize(m_done[b]));  // its previous DMA is done
+                GPUSA_TRY(cudaEventSynchronize(m_done[b]));  // wait for its last transfer
                 memcpy(m_buffer[b], static_cast<const uint8_t*>(host) + offset, length);
                 GPUSA_TRY(cudaMemcpyAsync(static_cast<uint8_t*>(device) + offset, m_buffer[b], length,
                     cudaMemcpyHostToDevice, 0));
@@ -122,7 +121,6 @@ namespace {
             }
 
             for (size_t k = 0; k < chunks; k++) {
-                // Chunk k+1 goes into the buffer copied out in the previous iteration.
                 if (k + 1 < chunks) {
                     GPUSA_TRY(issue(k + 1));
                 }
@@ -180,7 +178,6 @@ namespace {
         plan.ranking = base + rankingWork;
 
         const ClassLists layout = classLists(tables, n);
-
         const MergeParams mergeParams = tunedMergeParams();
 
         merger.plan(layout, mergeParams, mergeParams.levels);
@@ -206,7 +203,8 @@ namespace {
         }
 
         if (required + kGpuMemoryReserve > device.freeBytes) {
-            snprintf(lastError, sizeof lastError, "needs %lld MiB of device memory plus %lld MiB reserve, %lld MiB free",
+            snprintf(lastError, sizeof lastError,
+            "needs %lld MiB of device memory plus %lld MiB reserve, %lld MiB free",
                 static_cast<long long>(required >> 20), static_cast<long long>(kGpuMemoryReserve >> 20),
                 static_cast<long long>(device.freeBytes >> 20));
             return GpuStatus::NotEnoughMemory;
@@ -220,7 +218,7 @@ namespace {
         return error == cudaErrorMemoryAllocation ? GpuStatus::NotEnoughMemory : GpuStatus::Failed;
     }
 
-    // uploaded, if given, runs once the text is on the device.
+    // Calls uploaded, if given, once the text is on the device.
     GpuStatus uploadAndRank(gpusa::Construction& c, Staging& staging, const uint8_t* text, int32_t n, GpuBwtStats& s,
         const std::function<void()>* uploaded) {
         using namespace gpusa;
@@ -279,7 +277,7 @@ GpuStatus gpuQueryDevice(GpuDevice& device) {
     if (error != cudaSuccess || count == 0) {
         if (error != cudaSuccess) {
             setError("cudaGetDeviceCount", error);
-            cudaGetLastError();  // clear it
+            cudaGetLastError();
         } else {
             snprintf(lastError, sizeof lastError, "no CUDA device");
         }
@@ -302,6 +300,7 @@ GpuStatus gpuQueryDevice(GpuDevice& device) {
     }
 
     snprintf(device.name, sizeof device.name, "%s", properties.name);
+
     device.computeMajor = properties.major;
     device.computeMinor = properties.minor;
     device.multiprocessors = properties.multiProcessorCount;
@@ -325,7 +324,7 @@ int64_t gpuBwtRequiredBytes(int32_t n) {
 }
 
 namespace {
-    // A device memory pool that keeps all it is given, from reserve bytes on: allocating from it again is cheap.
+    // Creates a memory pool with reserve bytes that keeps its memory for reuse.
     cudaError_t createPool(cudaMemPool_t& pool, size_t reserve) {
         cudaMemPoolProps properties = {};
 
@@ -335,21 +334,32 @@ namespace {
         properties.location.id = 0;
 
         uint64_t keepAll = UINT64_MAX;  // don't hand memory back to the driver at syncs
-        cudaError_t error;
+
+        if (const cudaError_t error = cudaMemPoolCreate(&pool, &properties); error != cudaSuccess) {
+            return error;
+        }
+
+        if (const cudaError_t error = cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keepAll);
+            error != cudaSuccess) {
+            return error;
+        }
+
+        if (reserve == 0) {
+            return cudaSuccess;
+        }
+
+        // Allocate and free once, so that the pool holds the memory from here on.
         void* reserved = nullptr;
 
-        if ((error = cudaMemPoolCreate(&pool, &properties)) != cudaSuccess ||
-            (error = cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keepAll)) != cudaSuccess) {
+        if (const cudaError_t error = cudaMallocFromPoolAsync(&reserved, reserve, pool, 0); error != cudaSuccess) {
             return error;
         }
 
-        if (reserve > 0 && ((error = cudaMallocFromPoolAsync(&reserved, reserve, pool, 0)) != cudaSuccess ||
-                               (error = cudaFreeAsync(reserved, 0)) != cudaSuccess ||
-                               (error = cudaStreamSynchronize(0)) != cudaSuccess)) {
+        if (const cudaError_t error = cudaFreeAsync(reserved, 0); error != cudaSuccess) {
             return error;
         }
 
-        return cudaSuccess;
+        return cudaStreamSynchronize(0);
     }
 }
 
@@ -357,7 +367,7 @@ struct GpuBwtContext {
     cudaMemPool_t pool = nullptr;
     int32_t capacity = 0;
     Staging staging;
-    uint8_t* output[2] = {};  // gpuCompress()'s, page-locked, used in turn
+    uint8_t* output[2] = {};  // page-locked, used in turn by gpuCompress()
     size_t outputCapacity[2] = {};
     int nextOutput = 0;
 
@@ -366,7 +376,7 @@ struct GpuBwtContext {
     GpuBwtContext& operator=(const GpuBwtContext&) = delete;
 
     ~GpuBwtContext() {
-        cudaStreamSynchronize(0);  // the frees of the last construction
+        cudaStreamSynchronize(0);  // wait for the last frees
 
         if (pool) {
             cudaMemPoolDestroy(pool);
@@ -407,7 +417,6 @@ GpuStatus gpuCreateBwtContext(int32_t capacity, GpuBwtContext*& context) {
         return GpuStatus::Failed;
     }
 
-    // Reserve the peak once; the pool keeps it after the free.
     if (const cudaError_t error = createPool(created->pool, static_cast<size_t>(peak)); error != cudaSuccess) {
         return failed("memory pool", error);
     }
@@ -424,9 +433,10 @@ void gpuDestroyBwtContext(GpuBwtContext* context) {
 }
 
 namespace {
-    // Leaves the BWT in output as MergeOutput::Bwt describes it.
-    // With samples, also records the rows of text positions j * 2^logSample, j >= 1.
-    GpuStatus buildOnDevice(GpuBwtContext& context, gpusa::Construction& c, const uint8_t* text, int32_t n, GpuBwtStats& s, uint32_t*& lists, uint32_t*& output, gpusa::Merger& merger, uint32_t& suffixZeroRow, uint32_t* samples, int logSample, const std::function<void()>* uploaded = nullptr) {
+    // Leaves the BWT in output (MergeOutput::Bwt) and, with samples, records the rows of every 2^logSample-th position.
+    GpuStatus buildOnDevice(GpuBwtContext& context, gpusa::Construction& c, const uint8_t* text, int32_t n,
+        GpuBwtStats& s, uint32_t*& lists, uint32_t*& output, gpusa::Merger& merger, uint32_t& suffixZeroRow,
+        uint32_t* samples, int logSample, const std::function<void()>* uploaded = nullptr) {
         using namespace gpusa;
 
         MemoryPlan plan;
@@ -523,8 +533,8 @@ namespace {
     }
 }
 
-GpuStatus gpuBwt(GpuBwtContext* context, const uint8_t* text, int32_t n, uint8_t* bwt, int32_t& primary, GpuBwtStats* stats,
-    uint32_t* samples, int logSample) {
+GpuStatus gpuBwt(GpuBwtContext* context, const uint8_t* text, int32_t n, uint8_t* bwt, int32_t& primary,
+    GpuBwtStats* stats, uint32_t* samples, int logSample) {
     using namespace gpusa;
 
     if (!context) {
@@ -564,8 +574,8 @@ GpuStatus gpuBwt(GpuBwtContext* context, const uint8_t* text, int32_t n, uint8_t
     uint8_t* const deviceBwt = reinterpret_cast<uint8_t*>(output);
     cudaError_t error;
 
-    if ((error = cudaMemcpy(deviceBwt, reinterpret_cast<const uint8_t*>(c.text) + n - 1, 1, cudaMemcpyDeviceToDevice)) !=
-        cudaSuccess) {
+    if ((error = cudaMemcpy(deviceBwt, reinterpret_cast<const uint8_t*>(c.text) + n - 1, 1,
+             cudaMemcpyDeviceToDevice)) != cudaSuccess) {
         return failed("BWT", error);
     }
 
@@ -620,7 +630,7 @@ void* gpuAllocatePinned(size_t bytes) {
     void* pointer = nullptr;
 
     if (cudaMallocHost(&pointer, std::max<size_t>(bytes, 1)) != cudaSuccess) {
-        cudaGetLastError();  // clear it
+        cudaGetLastError();
         return nullptr;
     }
 
@@ -632,8 +642,6 @@ void gpuFreePinned(void* pointer) {
         cudaFreeHost(pointer);
     }
 }
-
-// ---- Decoding ----------------------------------------------------------------------------------
 
 namespace {
     template <class T>
@@ -649,7 +657,6 @@ namespace {
             }
         }
 
-        // From pool if given, freed into it in stream order.
         cudaError_t allocate(size_t count, int64_t& total, cudaMemPool_t pool = nullptr) {
             m_bytes = std::max<size_t>(count, 1) * sizeof(T);
             m_pooled = pool != nullptr;
@@ -672,7 +679,7 @@ namespace {
         bool m_pooled = false;
     };
 
-    // Owns a createPool() pool; declared before the arrays allocated from it, so it outlives them.
+    // Owns a memory pool. Declare it before the arrays that use it, so that it outlives them.
     class DevicePool {
      public:
         DevicePool() = default;
@@ -681,7 +688,7 @@ namespace {
 
         ~DevicePool() {
             if (m_pool) {
-                cudaStreamSynchronize(0);  // the arrays' frees
+                cudaStreamSynchronize(0);  // wait for the last frees
                 cudaMemPoolDestroy(m_pool);
             }
         }
@@ -711,14 +718,14 @@ namespace {
 namespace {
     struct DeviceDecode {
         bwarp::Container container;
-        DeviceArray<uint8_t> data, bwt;  // bwt padded to a multiple of 16 bytes
+        DeviceArray<uint8_t> data, bwt;  // padded to 16 bytes; invertOnDevice() replaces the BWT with the text
         DeviceArray<uint64_t> segmentOffsets, sliceOffsets;
         DeviceArray<bwarp::TableData> tables;
         DeviceArray<bwarp::gpu::DeviceTable> deviceTables;
         DeviceArray<uint32_t> error;
     };
 
-    // Leaves the BWT in d.bwt. With a pool, the device memory comes from it.
+    // Decodes a block to its BWT in d.bwt. Allocates from pool, if given.
     GpuStatus decodeOnDevice(const uint8_t* data, size_t size, DeviceDecode& d, GpuDecodeStats& s,
         cudaMemPool_t pool = nullptr) {
         using namespace bwarp;
@@ -809,8 +816,8 @@ namespace {
         return GpuStatus::Ok;
     }
 
-    // The text of d.bwt into text (at least 16 bytes, for its 16-byte stores). n > 0.
-    GpuStatus invertOnDevice(DeviceDecode& d, DeviceArray<uint32_t>& text, GpuDecodeStats& s, cudaMemPool_t pool) {
+    // Replaces the BWT in d.bwt with the text. n > 0.
+    GpuStatus invertOnDevice(DeviceDecode& d, GpuDecodeStats& s, cudaMemPool_t pool) {
         using namespace bwarp;
 
         const Layout& layout = d.container.layout;
@@ -832,7 +839,6 @@ namespace {
             (error = offsets.allocate(size_t(256) * tiles, s.deviceBytes, pool)) != cudaSuccess ||
             (error = samples.allocate(layout.samples, s.deviceBytes, pool)) != cudaSuccess ||
             (error = temp.allocate(scanBytes, s.deviceBytes, pool)) != cudaSuccess ||
-            (error = text.allocate((size_t(n) + 15) / 4 & ~size_t(3), s.deviceBytes, pool)) != cudaSuccess ||
             (layout.samples > 0 &&
                 (error = cudaMemcpy(samples.get(), d.container.samples.data(), size_t(layout.samples) * 4,
                      cudaMemcpyHostToDevice)) != cudaSuccess) ||
@@ -865,7 +871,7 @@ namespace {
 
         gpu::walkChains<<<(threads + gpu::kInverseThreads - 1) / gpu::kInverseThreads, gpu::kInverseThreads>>>(
             lf.get(), both ? psi.get() : nullptr, offsets.get(), tiles, samples.get(), primary, n,
-            static_cast<uint32_t>(layout.logSample), chains, reinterpret_cast<uint8_t*>(text.get()));
+            static_cast<uint32_t>(layout.logSample), chains, d.bwt.get());
 
         if ((error = cudaGetLastError()) != cudaSuccess || (error = cudaDeviceSynchronize()) != cudaSuccess) {
             return failed("inverse chains", error);
@@ -909,8 +915,7 @@ GpuStatus gpuDecode(const uint8_t* data, size_t size, std::vector<uint8_t>& bwt,
 }
 
 namespace {
-    // gpuDecompress(), downloading to room(n): where the n bytes of text go, or null if they don't fit. With a
-    // pool, the device memory comes from it; with storedChecksum, the check is left to the caller.
+    // Decompresses to room(n), null if n bytes don't fit. With storedChecksum, the caller checks the text.
     template <class Room>
     GpuStatus decompress(const uint8_t* data, size_t size, GpuDecodeStats* stats, Room room, cudaMemPool_t pool,
         uint32_t* storedChecksum) {
@@ -919,7 +924,6 @@ namespace {
         GpuDecodeStats local;
         GpuDecodeStats& s = stats ? *stats : local;
         DeviceDecode d;
-        DeviceArray<uint32_t> deviceText;
 
         s = GpuDecodeStats{};
 
@@ -930,7 +934,7 @@ namespace {
         const uint32_t n = d.container.layout.n;
 
         if (n > 0) {
-            if (const GpuStatus status = invertOnDevice(d, deviceText, s, pool); status != GpuStatus::Ok) {
+            if (const GpuStatus status = invertOnDevice(d, s, pool); status != GpuStatus::Ok) {
                 return status;
             }
         }
@@ -944,7 +948,7 @@ namespace {
             return GpuStatus::NotEnoughMemory;
         }
 
-        if (n > 0 && (error = cudaMemcpy(text, deviceText.get(), n, cudaMemcpyDeviceToHost)) != cudaSuccess) {
+        if (n > 0 && (error = cudaMemcpy(text, d.bwt.get(), n, cudaMemcpyDeviceToHost)) != cudaSuccess) {
             return failed("download", error);
         }
 
@@ -993,7 +997,7 @@ struct GpuDecompressContext {
     GpuDecompressContext& operator=(const GpuDecompressContext&) = delete;
 
     ~GpuDecompressContext() {
-        cudaStreamSynchronize(0);  // the frees of the last call
+        cudaStreamSynchronize(0);  // wait for the last frees
 
         if (pool) {
             cudaMemPoolDestroy(pool);
@@ -1010,15 +1014,15 @@ int64_t gpuDecompressRequiredBytes(const uint8_t* header, size_t size) {
         return -1;
     }
 
-    // As decodeOnDevice() and invertOnDevice() allocate, each rounded up for the pool's granularity.
+    // The arrays of decodeOnDevice() and invertOnDevice(), rounded up as in the pool.
     const Layout& layout = parsed.layout;
     const uint64_t n = layout.n;
     const uint64_t tiles = (n + gpu::kRankTile - 1) / gpu::kRankTile;
     const bool both = layout.samples + 1 <= gpu::kMaxBidirectionalChains;
     const uint64_t arrays[] = {size, n + 16, 8 * (uint64_t(layout.segments) + 1), 8 * (uint64_t(layout.slices) + 1),
         sizeof(TableData) * layout.segments, sizeof(gpu::DeviceTable) * layout.segments, 4, 4 * (n + 1),
-        both ? 4 * (n + 1) : 0, 1024 * tiles, 4 * uint64_t(layout.samples), (n + 16) & ~uint64_t(15)};
-    uint64_t total = uint64_t(1) << 20;  // the scan's temporary storage, with room to spare
+        both ? 4 * (n + 1) : 0, 1024 * tiles, 4 * uint64_t(layout.samples)};
+    uint64_t total = uint64_t(1) << 20;  // for the temporary storage of the scan
 
     for (const uint64_t bytes : arrays) {
         total += (bytes + 4095) & ~uint64_t(4095);
@@ -1074,11 +1078,8 @@ GpuStatus gpuDecompress(GpuDecompressContext* context, const uint8_t* data, size
         context ? context->pool : nullptr, storedChecksum);
 }
 
-// ---- Encoding ----------------------------------------------------------------------------------
-
 namespace {
-    // Device memory a pool for encodeOnDevice() reserves ahead: the BWT, the per-segment and per-slice arrays, and
-    // typically enough for the ops and the body, sized on the way.
+    // Returns the device memory to reserve for encodeOnDevice(): typically enough for all it allocates.
     size_t encodeReserve(const bwarp::Layout& coding) {
         const size_t perSegment =
             bwarp::gpu::kReservedOps * 6 + sizeof(bwarp::TableData) + sizeof(bwarp::gpu::DeviceTable) + 64;
@@ -1087,9 +1088,8 @@ namespace {
         return size_t(coding.n) * 2 + 16 + coding.segments * perSegment + coding.slices * perSlice + (size_t(1) << 20);
     }
 
-    // encodeBwt() of a valid input with n > 0 whose BWT is on the device, padded to 16 bytes: leaves the tables and
-    // streams in body, bodyBytes of them, and writes the header, samples and offsets to index. Everything comes
-    // from pool. prepare(bodyBytes) runs while the device places the body, which is done on return.
+    // Encodes a BWT on the device, n > 0 and padded to 16 bytes: tables and streams to body, the rest to index.
+    // prepare(bodyBytes) runs while the device places the body.
     template <class Prepare>
     GpuStatus encodeOnDevice(const uint8_t* deviceBwt, int32_t n, int32_t primary, uint32_t checksum,
         const uint32_t* samples, int recordedLogSample, const EncodeParams& params, cudaMemPool_t pool,
@@ -1103,7 +1103,7 @@ namespace {
         auto start = std::chrono::steady_clock::now();
         DeviceArray<uint32_t> cost, ops, wordCounts, states, sliceWords, sliceStates;
         DeviceArray<uint16_t> words, scratch;
-        const uint32_t scratchWords = 1u << (coding.logSlice - 1);  // per slice: as many bytes as it codes, at most
+        const uint32_t scratchWords = 1u << (coding.logSlice - 1);  // per slice, as many bytes as it has
         DeviceArray<uint64_t> decisions, opOffsets, deviceSegmentOffsets, deviceSliceOffsets;
         DeviceArray<unsigned long long> tokens;
         DeviceArray<TableData> tables;
@@ -1142,7 +1142,6 @@ namespace {
         s.uploadSeconds += secondsSince(start);
         start = std::chrono::steady_clock::now();
 
-        // Up to 2^16 bytes per segment, the counts pack into 16 bits.
         (coding.logSegment <= 16 ? gpu::chooseTables<true> : gpu::chooseTables<false>)<<<coding.segments,
             gpu::kChooseThreads>>>(deviceBwt, coding.n, coding.logSegment, coding.logSlice,
             static_cast<uint32_t>(params.contexts), cost.get(), tables.get(), decisions.get());
@@ -1208,7 +1207,6 @@ namespace {
             sliceOffsets[sl + 1] = sliceOffsets[sl] + kLanes * 4 + 2 * uint64_t(streamWords[sl]);
         }
 
-        // The device writes the body, the tables and streams, while the host writes the index and prepares.
         bodyBytes = sliceOffsets.back();
 
         if ((error = body.allocate(bodyBytes, s.deviceBytes, pool)) != cudaSuccess ||
@@ -1221,7 +1219,7 @@ namespace {
             return failed("placing", error);
         }
 
-        // If a stream outgrew its scratch (incompressible data), all are encoded again, in place.
+        // If a stream didn't fit into its scratch (incompressible data), encode them all again, directly into the body.
         to.offsets = deviceSliceOffsets.get();
         to.out = body.get();
         gpu::placeTables<<<coding.segments, 256>>>(words.get(), opOffsets.get(), wordCounts.get(), states.get(),
@@ -1242,7 +1240,7 @@ namespace {
         }
 
         if (const GpuStatus status = prepare(bodyBytes); status != GpuStatus::Ok) {
-            cudaDeviceSynchronize();  // before the arrays go
+            cudaDeviceSynchronize();  // before the arrays are freed
             return status;
         }
 
@@ -1287,7 +1285,7 @@ GpuStatus gpuEncode(const uint8_t* bwt, int32_t n, int32_t primary, uint32_t che
 
     cudaError_t error;
     auto start = std::chrono::steady_clock::now();
-    DevicePool pool;  // declared first: it outlives the arrays
+    DevicePool pool;
     DeviceArray<uint8_t> deviceBwt, body;
     uint64_t bodyBytes = 0;
 
@@ -1306,7 +1304,6 @@ GpuStatus gpuEncode(const uint8_t* bwt, int32_t n, int32_t primary, uint32_t che
 
     s.uploadSeconds = secondsSince(start);
 
-    // While the device places the body, the host makes room for it.
     const GpuStatus status = encodeOnDevice(deviceBwt.get(), n, primary, checksum, samples, recordedLogSample,
         params, pool.get(), body, bodyBytes, out, e, s, [&](uint64_t bytes) {
             out.resize(out.size() + bytes);
@@ -1329,11 +1326,8 @@ GpuStatus gpuEncode(const uint8_t* bwt, int32_t n, int32_t primary, uint32_t che
     return GpuStatus::Ok;
 }
 
-// ---- Compression -------------------------------------------------------------------------------
-
 namespace {
-    // The BWT as gpuBwt() downloads it, padded with zeros to 16 more bytes: byte 0, the sentinel's row, is
-    // T[n - 1], and the merge's byte head, suffix 0's, is left out.
+    // Moves the merge's output into gpuBwt()'s layout, padded with 16 zero bytes.
     __global__ void packBwt(const uint8_t* __restrict__ merged, const uint8_t* __restrict__ text, uint32_t n,
         uint32_t head, uint8_t* __restrict__ bwt) {
         for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n + 16; i += gridDim.x * blockDim.x) {
@@ -1382,7 +1376,6 @@ GpuStatus gpuCompress(GpuBwtContext* context, const uint8_t* text, int32_t n, co
         return GpuStatus::Invalid;
     }
 
-    // The size and parameters, before building anything: as for an empty input, which has no rows to check.
     if (n < 0 || uint32_t(n) > kMaxBlockBytes || !validEncodeInput(0, 0, nullptr, kAutoMinLogSample, params)) {
         snprintf(lastError, sizeof lastError, "invalid encoding parameters");
         return GpuStatus::Invalid;
@@ -1395,7 +1388,7 @@ GpuStatus gpuCompress(GpuBwtContext* context, const uint8_t* text, int32_t n, co
 
     context->nextOutput ^= 1;
 
-    // Too small to build on the device: gpuBwt() and gpuEncode().
+    // Too small for the device path.
     if (n <= 1) {
         uint8_t bwt = 0;
         GpuStatus status;
@@ -1414,17 +1407,17 @@ GpuStatus gpuCompress(GpuBwtContext* context, const uint8_t* text, int32_t n, co
         return GpuStatus::Ok;
     }
 
-    // The checksum on the CPU while the device builds the BWT, after the upload, which it would slow down.
+    // Compute the checksum on the CPU, but only after the upload, which it would slow down.
     std::future<uint32_t> checksum;
     const std::function<void()> uploaded = [&] {
         checksum = std::async(std::launch::async, [=] { return crc32c(text, size_t(n)); });
     };
 
-    DeviceArray<uint8_t> deviceBwt, body;  // from the context's pool, which outlives them
+    DeviceArray<uint8_t> deviceBwt, body;
     cudaError_t error;
     std::chrono::steady_clock::time_point start;
 
-    // The construction's memory goes back to the pool, in stream order, before the encoder takes from it.
+    // This scope returns the memory of the construction to the pool before the encoder needs it.
     {
         gpusa::Construction c(context->pool);
         gpusa::Merger merger;
@@ -1462,7 +1455,6 @@ GpuStatus gpuCompress(GpuBwtContext* context, const uint8_t* text, int32_t n, co
         return GpuStatus::Failed;
     }
 
-    // While the device places the body, the host copies the index into the output buffer.
     uint64_t bodyBytes = 0;
     const GpuStatus status = encodeOnDevice(deviceBwt.get(), n, primary, checksum.get(), samples.data(),
         kAutoMinLogSample, params, context->pool, body, bodyBytes, index, e, s.encode, [&](uint64_t bytes) {

@@ -37,7 +37,7 @@ namespace {
     constexpr int kExitOk = 0;
     constexpr int kExitError = 1;
     constexpr int kMaxPaths = 2;
-    constexpr int64_t kMaxTextSize = INT32_MAX - 1024;  // sadcs's limit
+    constexpr int64_t kMaxTextSize = INT32_MAX - 1024;  // limit of the BWT construction
 
     struct Options {
         const char* paths[kMaxPaths] = {};
@@ -202,8 +202,8 @@ namespace {
         const int64_t size = static_cast<int64_t>(text.size());
 
         if (size > kMaxTextSize) {
-            printf("bwarp: '%s' is too large (%lld bytes, at most %lld supported)\n", path, static_cast<long long>(size),
-                static_cast<long long>(kMaxTextSize));
+            printf("bwarp: '%s' is too large (%lld bytes, at most %lld supported)\n", path,
+                static_cast<long long>(size), static_cast<long long>(kMaxTextSize));
             return false;
         }
 
@@ -216,7 +216,7 @@ namespace {
         return seconds > 0.0 ? static_cast<double>(bytes) / (1024.0 * 1024.0) / seconds : 0.0;
     }
 
-    // where: what failed, as "'file', block 1: ", or nothing.
+    // Returns whether status is Ok.
     bool reportGpu(GpuStatus status, const std::string& where = "") {
         if (status != GpuStatus::Ok) {
             printf("bwarp: %s%s: %s\n", where.c_str(),
@@ -232,7 +232,6 @@ namespace {
         return true;
     }
 
-    // bwt may be text.
     bool runGpuBwt(const uint8_t* text, int32_t n, uint8_t* bwt, int32_t& primary, double& seconds, GpuBwtStats& stats,
         uint32_t* samples = nullptr, int logSample = 0) {
         const GpuStatus status = gpuBwt(text, n, bwt, primary, &stats, samples, logSample);
@@ -300,7 +299,7 @@ namespace {
             return kExitError;
         }
 
-        // In place of the text.
+        // The BWT overwrites the text.
         const auto start = std::chrono::steady_clock::now();
         int32_t primary = 0;
         double gpuSeconds = 0.0;
@@ -399,7 +398,7 @@ namespace {
         return kExitOk;
     }
 
-    // error_code overloads: bwarp builds without exceptions.
+    // Uses the error_code overloads, as bwarp builds without exceptions.
     bool listFiles(const std::filesystem::path& dir, bool recursive, std::vector<std::filesystem::path>& files) {
         std::error_code error;
         auto collect = [&](auto iterator) {
@@ -487,7 +486,6 @@ namespace {
         return testFile(options);
     }
 
-    // The best of options.runs builds after a warmup, host to host.
     struct BenchRun {
         int64_t bytes = 0;
         double seconds = 0.0;
@@ -574,9 +572,8 @@ namespace {
             megabytesPerSecond(run.bytes, run.seconds), run.peakPerByte);
     }
 
-    // The file at path, or the files in it; names for the table rows.
-    bool collectFiles(const Options& options, std::vector<std::filesystem::path>& files, std::vector<std::string>& names,
-        int& nameWidth) {
+    bool collectFiles(const Options& options, std::vector<std::filesystem::path>& files,
+        std::vector<std::string>& names, int& nameWidth) {
         const std::filesystem::path path(options.paths[0]);
         std::error_code error;
         const bool directory = std::filesystem::is_directory(path, error);
@@ -653,8 +650,8 @@ namespace {
         int64_t compressed = 0;
         double encodeSeconds = 0.0;
         double decodeSeconds = 0.0;
-        double gpuEncodeSeconds = 0.0;  // the encoder's device phases
-        double gpuCompressSeconds = 0.0;  // gpuCompress(), host to host
+        double gpuEncodeSeconds = 0.0;
+        double gpuCompressSeconds = 0.0;
         double gpuSeconds = 0.0;        // the decompressor's
         double gpuStreamSeconds = 0.0;
         double gpuInverseSeconds = 0.0;
@@ -689,7 +686,8 @@ namespace {
         if (gpu) {
             printf(" %8.1f %8.1f %8.1f %8.1f %8.1f", megabytesPerSecond(run.bytes, run.gpuEncodeSeconds),
                 megabytesPerSecond(run.bytes, run.gpuCompressSeconds), megabytesPerSecond(run.bytes, run.gpuSeconds),
-                megabytesPerSecond(run.bytes, run.gpuStreamSeconds), megabytesPerSecond(run.bytes, run.gpuInverseSeconds));
+                megabytesPerSecond(run.bytes, run.gpuStreamSeconds),
+                megabytesPerSecond(run.bytes, run.gpuInverseSeconds));
         }
 
         printf("  %s\n", verdict);
@@ -731,7 +729,8 @@ namespace {
             GpuBwtStats gpuStats;
             RatioRun run;
 
-            if (params.logSample != 0 && (params.logSample < kAutoMinLogSample || params.logSample > bwarp::kMaxLogSample)) {
+            if (params.logSample != 0 &&
+                (params.logSample < kAutoMinLogSample || params.logSample > bwarp::kMaxLogSample)) {
                 printf("bwarp: invalid --sample\n");
                 return kExitError;
             }
@@ -751,7 +750,8 @@ namespace {
             bwt.resize(n);
             samples.resize(bwarp::sampleCount(static_cast<uint32_t>(n), kAutoMinLogSample));
 
-            if (!runGpuBwt(text.data(), n, bwt.data(), primary, gpuSeconds, gpuStats, samples.data(), kAutoMinLogSample)) {
+            if (!runGpuBwt(text.data(), n, bwt.data(), primary, gpuSeconds, gpuStats, samples.data(),
+                kAutoMinLogSample)) {
                 continue;
             }
 
@@ -776,7 +776,7 @@ namespace {
                 ok = decodedSamples[j] == samples[((j + 1) << (run.stats.logSample - kAutoMinLogSample)) - 1];
             }
 
-            // The faster of two runs, the first one warming up.
+            // Keep the faster of two runs. The first one warms up.
             for (int r = 0; options.gpu && ok && r < 2; r++) {
                 std::vector<uint8_t> gpuEncoded;
                 GpuEncodeStats stats;
@@ -790,7 +790,8 @@ namespace {
 
                 ok = gpuEncoded == encoded;
 
-                const double device = stats.chooseSeconds + stats.tableSeconds + stats.streamSeconds + stats.placeSeconds;
+                const double device = stats.chooseSeconds + stats.tableSeconds + stats.streamSeconds +
+                    stats.placeSeconds;
 
                 if (r == 0 || device < run.gpuEncodeSeconds) {
                     run.gpuEncodeSeconds = device;
@@ -805,8 +806,6 @@ namespace {
                 }
             }
 
-            // The whole compression on the device, host to host, with a context made beforehand. --verbose also
-            // times building the BWT and encoding it as two calls, gpuBwt() and gpuEncode(), for comparison.
             GpuBwtContext* context = nullptr;
 
             if (options.gpu && ok && !reportGpu(gpuCreateBwtContext(n, context))) {
@@ -818,7 +817,8 @@ namespace {
                 size_t size = 0;
                 GpuCompressStats stats;
                 const auto runStart = std::chrono::steady_clock::now();
-                const GpuStatus status = gpuCompress(context, text.data(), n, params, compressed, size, nullptr, &stats);
+                const GpuStatus status = gpuCompress(context, text.data(), n, params, compressed, size, nullptr,
+                    &stats);
                 const double seconds = secondsSince(runStart);
 
                 if (!reportGpu(status)) {
@@ -882,8 +882,8 @@ namespace {
                 }
 
                 if (options.verbose && r == 1) {
-                    printf("  GPU decompressor: upload %.2f ms, tables %.2f ms, finishing %.2f ms, streams %.2f ms, LF %.2f ms, "
-                           "chains %.2f ms, download %.2f ms, %lld MiB\n",
+                    printf("  GPU decompressor: upload %.2f ms, tables %.2f ms, finishing %.2f ms, streams %.2f ms, "
+                           "LF %.2f ms, chains %.2f ms, download %.2f ms, %lld MiB\n",
                         1e3 * stats.uploadSeconds, 1e3 * stats.tableSeconds, 1e3 * stats.finishSeconds,
                         1e3 * stats.streamSeconds, 1e3 * stats.rankSeconds, 1e3 * stats.chainSeconds,
                         1e3 * stats.downloadSeconds, static_cast<long long>(stats.deviceBytes >> 20));
@@ -903,9 +903,6 @@ namespace {
         return passed == files.size() ? kExitOk : kExitError;
     }
 
-    // ---- compress and decompress ---------------------------------------------------------------
-
-    // Page-locked host memory: transfers from and to it skip the staging copies.
     class PinnedBuffer {
      public:
         PinnedBuffer() = default;
@@ -942,14 +939,14 @@ namespace {
         std::filesystem::path in, out;
         std::string name;
         int64_t size = 0;       // of the input
-        int64_t text = 0;       // of the text: compressing, the input's; decompressing, its blocks' together
+        int64_t text = 0;       // of the uncompressed text
         int64_t outBytes = 0;   // written so far
-        double seconds = 0.0;   // in the (de)compression calls
-        bool started = false;   // its output written to
+        double seconds = 0.0;   // spent in gpuCompress() or gpuDecompress()
+        bool started = false;   // the output file exists
         bool failed = false;
     };
 
-    // Compressing, a piece of a file's text, at most --block bytes; decompressing, one of the file's blocks.
+    // A block of a file: a piece of its text when compressing, a compressed block when decompressing.
     struct Block {
         size_t job = 0;
         int64_t offset = 0;  // in the input
@@ -964,9 +961,8 @@ namespace {
         return path.extension() == kExtension;
     }
 
-    // Pairs each input with its output: a file with paths[1], or with its name plus or minus .bwarp; a directory's
-    // files (compressing all, decompressing those ending in .bwarp) with the same names under paths[1]. Existing
-    // outputs are an error without --force.
+    // Pairs each input file with its output, named as docs/commands.md describes.
+    // Returns false on bad arguments, or if an output exists without --force.
     bool planJobs(const Options& options, bool compressing, std::vector<FileJob>& jobs, int& nameWidth) {
         if (options.pathCount < 1) {
             printUsage();
@@ -1055,7 +1051,7 @@ namespace {
         return true;
     }
 
-    // Each file's text in pieces of blockBytes, the last one shorter; an empty file as one empty block.
+    // Splits each file into blocks of blockBytes. An empty file gets one empty block.
     void splitBlocks(std::vector<FileJob>& jobs, int64_t blockBytes, std::vector<Block>& blocks) {
         for (size_t j = 0; j < jobs.size(); j++) {
             FileJob& job = jobs[j];
@@ -1074,8 +1070,8 @@ namespace {
         }
     }
 
-    // Each file's blocks, from their headers and the sizes that end their indexes (see docs/format.md): false
-    // unless they cover the file exactly.
+    // Finds each file's blocks from their headers and indexes (docs/format.md).
+    // Returns false unless the blocks cover every file exactly.
     bool scanBlocks(std::vector<FileJob>& jobs, std::vector<Block>& blocks) {
         for (size_t j = 0; j < jobs.size(); j++) {
             FileJob& job = jobs[j];
@@ -1105,7 +1101,7 @@ namespace {
                     return false;
                 }
 
-                // Only the last block has the flag, so whole blocks missing at the end are caught too.
+                // Only the last block has the flag, so missing blocks at the end are detected, too.
                 if (parsed.last != (size == left)) {
                     printf(parsed.last ? "bwarp: '%s' is corrupt: data after its last block, block %d\n"
                                        : "bwarp: '%s' is truncated: it ends after block %d, without its last\n",
@@ -1150,14 +1146,13 @@ namespace {
         double write = 0.0;     // waiting for the writer
     };
 
-    // Writes one block at a time on another thread while the next one is made: its data must stay put until the
-    // next call, or wait().
+    // Writes one block at a time on another thread; its data must stay put until the next write() or wait().
     class BlockWriter {
      public:
         BlockWriter(std::vector<FileJob>& jobs, CodingTotals& totals) : m_jobs(jobs), m_totals(totals) {}
 
-        // False if the block before failed. With expected, also checks the data's CRC-32C against it meanwhile,
-        // reporting a mismatch as the block called name: the block fails, after it was written.
+        // Starts writing a block; with expected, also checks the data's CRC-32C, reporting a mismatch under name.
+        // Returns false if the block before failed.
         bool write(const Block& block, const uint8_t* data, size_t size, const uint32_t* expected = nullptr,
             const std::string& name = "") {
             if (!wait()) {
@@ -1230,8 +1225,8 @@ namespace {
         });
     }
 
-    // Reads block i + 1 while process(i) runs, from pending, block 0's read, which the caller started. Stops at
-    // the first failure, marking that block's file as failed.
+    // Reads block i + 1 while process(i) runs; pending is block 0's read, already started.
+    // Returns false at the first failure, marking that block's file as failed.
     template <class Process>
     bool pipelineBlocks(std::vector<FileJob>& jobs, const std::vector<Block>& blocks, PinnedBuffer* buffers,
         CodingTotals& totals, std::future<bool> pending, Process process) {
@@ -1261,7 +1256,6 @@ namespace {
         return true;
     }
 
-    // Outputs of failed files that were written to are incomplete: removed.
     void removeFailed(const std::vector<FileJob>& jobs) {
         for (const FileJob& job : jobs) {
             std::error_code error;
@@ -1281,7 +1275,6 @@ namespace {
             "ns/B");
     }
 
-    // Bits per byte of the text, its megabytes per second and nanoseconds per byte.
     void printCodingRow(const char* name, int nameWidth, int64_t in, int64_t out, int64_t compressed, int64_t text,
         double seconds) {
         printf("%-*s %12lld %12lld %6.3f %8.2f %8.1f %7.3f\n", nameWidth, name, static_cast<long long>(in),
@@ -1289,8 +1282,7 @@ namespace {
             megabytesPerSecond(text, seconds), nanosecondsPerByte(text, seconds));
     }
 
-    // Prints the totals and the phases: the time over all files counts the setup before the first, as a whole
-    // run's time does (the Large Text Compression Benchmark's ns/byte).
+    // Prints the totals and the phases; the time over all files includes the setup before the first.
     void printCodingTotals(const char* verb, int nameWidth, size_t files, const CodingTotals& t, int64_t text,
         double setup, double wall) {
         if (files > 1) {
@@ -1305,9 +1297,10 @@ namespace {
             1e3 * setup, 1e3 * t.gpu, 1e3 * t.readWait, 1e3 * t.write);
     }
 
-    // "'file'" or "'file', block k" for files of several blocks.
+    // Returns the name of a block for messages. The number is left out if the file has only one block.
     std::string blockName(const FileJob& job, const Block& block) {
-        return "'" + job.in.string() + "'" + (block.index > 0 || !block.last ? ", block " + std::to_string(block.index) : "");
+        return "'" + job.in.string() + "'" +
+            (block.index > 0 || !block.last ? ", block " + std::to_string(block.index) : "");
     }
 
     int cmdCompress(const Options& options) {
@@ -1322,7 +1315,7 @@ namespace {
 
         splitBlocks(jobs, options.blockBytes, blocks);
 
-        // Two input buffers and one context for the largest block, the first block read meanwhile.
+        // Allocate the input buffers and the context while the first block is read.
         auto start = std::chrono::steady_clock::now();
         int64_t largest = 1;
 
@@ -1355,7 +1348,8 @@ namespace {
 
         if (!options.quiet) {
             printf("%s: %zu file%s, %zu block%s, segments 2^%d, slices 2^%d, %d contexts, samples %s\n",
-                options.paths[0], jobs.size(), jobs.size() == 1 ? "" : "s", blocks.size(), blocks.size() == 1 ? "" : "s",
+                options.paths[0], jobs.size(), jobs.size() == 1 ? "" : "s", blocks.size(),
+                blocks.size() == 1 ? "" : "s",
                 params.logSegment, params.logSlice, params.contexts,
                 params.logSample != 0 ? ("2^" + std::to_string(params.logSample)).c_str() : "auto");
             printCodingHeader(nameWidth, "compressed");
@@ -1366,7 +1360,7 @@ namespace {
 
         start = std::chrono::steady_clock::now();
 
-        // gpuCompress() alternates between two output buffers, so the writer has block i's while i + 1 is made.
+        // gpuCompress() alternates between two output buffers, so one can be written while the other is filled.
         bool ok = pipelineBlocks(jobs, blocks, buffers, totals, std::move(first), [&](size_t i) {
             const Block& block = blocks[i];
             FileJob& job = jobs[block.job];
@@ -1408,7 +1402,8 @@ namespace {
             }
 
             if (block.last && !options.quiet) {
-                printCodingRow(job.name.c_str(), nameWidth, job.size, job.outBytes, job.outBytes, job.size, job.seconds);
+                printCodingRow(job.name.c_str(), nameWidth, job.size, job.outBytes, job.outBytes, job.size,
+                    job.seconds);
             }
 
             return true;
@@ -1433,7 +1428,6 @@ namespace {
             return kExitError;
         }
 
-        // The blocks' sizes, from their headers, so that the buffers are made before the first is read.
         auto start = std::chrono::steady_clock::now();
 
         if (!scanBlocks(jobs, blocks)) {
@@ -1448,8 +1442,7 @@ namespace {
             deviceBytes = std::max(deviceBytes, block.deviceBytes);
         }
 
-        // Two of each: block i is read while i - 1 is decompressed, which is written while i is decompressed. The
-        // first block is read while the rest are made.
+        // Two buffers each, so that reading, decompressing and writing can overlap.
         PinnedBuffer buffers[2], texts[2];
         const auto failed = [&] {
             printf("bwarp: cannot allocate %lld bytes of page-locked memory\n",
@@ -1463,14 +1456,7 @@ namespace {
 
         std::future<bool> first = startRead(jobs, blocks, buffers, 0);
 
-        for (size_t b = 0; b < std::min<size_t>(2, blocks.size()); b++) {
-            if ((b > 0 && !buffers[b].allocate(static_cast<size_t>(largestIn))) ||
-                !texts[b].allocate(static_cast<size_t>(largestText))) {
-                return failed();
-            }
-        }
-
-        // Device memory for the largest block, reused by all.
+        // Device memory for the largest block, reused by all. Reserved before the other buffers (docs/internals.md).
         GpuDecompressContext* created = nullptr;
 
         if (!reportGpu(gpuCreateDecompressContext(deviceBytes, created))) {
@@ -1479,6 +1465,13 @@ namespace {
 
         const std::unique_ptr<GpuDecompressContext, void (*)(GpuDecompressContext*)> context(
             created, gpuDestroyDecompressContext);
+
+        for (size_t b = 0; b < std::min<size_t>(2, blocks.size()); b++) {
+            if ((b > 0 && !buffers[b].allocate(static_cast<size_t>(largestIn))) ||
+                !texts[b].allocate(static_cast<size_t>(largestText))) {
+                return failed();
+            }
+        }
 
         const double setup = secondsSince(start);
 
@@ -1496,7 +1489,7 @@ namespace {
         bool ok = pipelineBlocks(jobs, blocks, buffers, totals, std::move(first), [&](size_t i) {
             const Block& block = blocks[i];
             FileJob& job = jobs[block.job];
-            PinnedBuffer& text = texts[i % 2];  // block i - 2's, written before block i - 1's write started
+            PinnedBuffer& text = texts[i % 2];  // already written to disk
             size_t n = 0;
             GpuDecodeStats stats;
             const auto phase = std::chrono::steady_clock::now();
@@ -1529,7 +1522,8 @@ namespace {
             }
 
             if (block.last && !options.quiet) {
-                printCodingRow(job.name.c_str(), nameWidth, job.size, job.outBytes, job.size, job.outBytes, job.seconds);
+                printCodingRow(job.name.c_str(), nameWidth, job.size, job.outBytes, job.size, job.outBytes,
+                    job.seconds);
             }
 
             return true;
@@ -1546,7 +1540,7 @@ namespace {
     }
 }
 
-// The command line as main() gets it: an exit code. The self-test runs commands through it.
+// Runs a command line and returns the exit code. The self-test uses it, too.
 int runCommand(int argc, char** argv) {
     if (argc < 2) {
         printUsage();

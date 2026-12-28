@@ -30,7 +30,7 @@ CheckResult checkBwt(const uint8_t* text, int32_t n, const uint8_t* bwt, int32_t
         return fail(-1, "primary index out of range");
     }
 
-    // n + 1 rows; row primary is the sentinel's, the others hold bwt[u] in order. lf[u]: where u's row maps to.
+    // lf[u] is the row that the row of bwt[u] maps to. Row primary, the sentinel's, isn't stored.
     std::vector<int32_t> lf(static_cast<size_t>(n));
     int32_t next[256] = {};
 
@@ -48,7 +48,7 @@ CheckResult checkBwt(const uint8_t* text, int32_t n, const uint8_t* bwt, int32_t
         lf[u] = next[bwt[u]]++;
     }
 
-    // From the sentinel's suffix (row 0), LF spells the text backwards.
+    // Starting from row 0, LF spells the text backwards.
     int32_t row = 0;
 
     for (int32_t i = n - 1; i >= 0; i--) {

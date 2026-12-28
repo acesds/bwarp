@@ -1,8 +1,5 @@
 /*
- * decode.cuh - The decoder kernels: a block's tables and rANS streams back to its BWT.
- *
- * The tables take a thread per segment, their frequencies and slot tables a block per segment, and the streams
- * a warp per slice, lane j decoding the slice's lane j.
+ * decode.cuh - The decoder kernels, which turn a block back into its BWT.
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * Copyright (c) 2026 Alex Schumacher
@@ -17,7 +14,6 @@
 #include "table.h"
 
 namespace bwarp::gpu {
-    // What the stream decoder reads of a segment's table.
     struct DeviceTable {
         uint32_t contexts;
         uint8_t symbols[256];  // by rank
@@ -44,10 +40,9 @@ namespace bwarp::gpu {
     static_assert(maxCountQ(kMaxCountMantissa) < 256, "predicted q must fit a byte");
 #endif
 
-    // A warp per segment: lane 0 runs the coder, the whole warp ranks the bytes and predicts the rows in between,
-    // as codeTable() does serially. tables must be zeroed.
-    __global__ void __launch_bounds__(kTableWarps * 32) decodeTables(const uint8_t* data, const uint64_t* segmentOffsets,
-        uint32_t segments, uint32_t lengthCodes, TableData* tables, uint32_t* error) {
+    // Decodes a table per warp, with the same result as codeTable(). tables must be zeroed.
+    __global__ void __launch_bounds__(kTableWarps * 32) decodeTables(const uint8_t* data,
+        const uint64_t* segmentOffsets, uint32_t segments, uint32_t lengthCodes, TableData* tables, uint32_t* error) {
         __shared__ __align__(16) uint8_t modelBytes[kTableWarps][sizeof(TableModels)];
         __shared__ __align__(16) uint8_t predictorBytes[kTableWarps][sizeof(Predictor)];
         __shared__ uint8_t predictedQ[kTableWarps][kPredictedEntries];
@@ -87,7 +82,7 @@ namespace bwarp::gpu {
             return;
         }
 
-        // Ranks as rankSymbols(): by count, descending, ties by byte.
+        // Same order as rankSymbols(): by count, descending, ties by byte.
         for (uint32_t b = lane; b < 256; b += 32) {
             byteQ[warp][b] = table.byteQ[b];
         }
@@ -177,7 +172,7 @@ namespace bwarp::gpu {
         }
     }
 
-    // The last entry of code[0, size) whose cumulative frequency is at most slot.
+    // Returns the entry of code[0, size) that contains slot.
     __device__ uint32_t findSlot(const uint32_t* code, uint32_t size, uint32_t slot) {
         uint32_t low = 0, high = size;  // code[low] <= slot < code[high]
 
@@ -194,7 +189,7 @@ namespace bwarp::gpu {
         return low;
     }
 
-    // A block per segment. The slot tables only with slots, for decoding.
+    // Derives each segment's frequencies and, if slots is set, the slot tables for decoding.
     __global__ void finishTables(const TableData* tables, DeviceTable* out, bool slots) {
         const TableData& table = tables[blockIdx.x];
         DeviceTable& device = out[blockIdx.x];
@@ -254,7 +249,7 @@ namespace bwarp::gpu {
         return uint32_t(p[0]) | uint32_t(p[1]) << 8;
     }
 
-    // The low k bytes of a 16-byte block, as its two halves.
+    // Masks for the low k bytes of a 16-byte block, as two halves.
     __device__ __forceinline__ uint64_t lowBytes(uint32_t k) {
         return k >= 8 ? ~0ull : (1ull << (8 * k)) - 1;
     }
@@ -263,13 +258,12 @@ namespace bwarp::gpu {
         return k <= 8 ? 0 : k >= 16 ? ~0ull : (1ull << (8 * (k - 8))) - 1;
     }
 
-    // Writes a lane's runs as aligned 16-byte stores, staged in registers, at a cost independent of the run
-    // length. Lanes are 1 KiB apart, so byte stores would each cost a memory transaction.
+    // Writes a lane's runs as aligned 16-byte stores, staged in registers.
     struct RunWriter {
         uint8_t* out;
-        uint64_t low = 0, high = 0;  // the block ending at pos
-        uint32_t fill;               // its bytes so far; pos - fill is 16-aligned
-        uint32_t skip;               // its leading bytes that belong to the previous lane
+        uint64_t low = 0, high = 0;  // the current 16-byte block
+        uint32_t fill;               // how many of its bytes are filled
+        uint32_t skip;               // how many of its first bytes belong to the previous lane
 
         __device__ RunWriter(uint8_t* out, uint32_t pos) : out(out), fill(pos & 15), skip(pos & 15) {}
 
@@ -297,7 +291,8 @@ namespace bwarp::gpu {
                 if (fill == 16) {
                     if (skip == 0) {
                         *reinterpret_cast<uint4*>(out + pos - 16) = make_uint4(static_cast<uint32_t>(low),
-                            static_cast<uint32_t>(low >> 32), static_cast<uint32_t>(high), static_cast<uint32_t>(high >> 32));
+                            static_cast<uint32_t>(low >> 32), static_cast<uint32_t>(high),
+                            static_cast<uint32_t>(high >> 32));
                     } else {
                         flush(pos);
                     }
@@ -308,7 +303,6 @@ namespace bwarp::gpu {
             }
         }
 
-        // Writes the staged bytes one by one.
         __device__ void flush(uint32_t pos) {
             for (uint32_t i = skip; i < fill; i++) {
                 out[pos - fill + i] = static_cast<uint8_t>(i < 8 ? low >> (8 * i) : high >> (8 * (i - 8)));
@@ -316,7 +310,7 @@ namespace bwarp::gpu {
         }
     };
 
-    // A warp per slice; the lanes take refill words in lane order, as the format prescribes.
+    // Decodes one slice per warp. The lanes take refill words in lane order.
     __global__ void __launch_bounds__(kSliceWarps * 32) decodeSlices(const uint8_t* data, const uint64_t* sliceOffsets,
         uint32_t slices, uint32_t n, int logSegment, int logSlice, const DeviceTable* tables, uint8_t* bwt,
         uint32_t* error) {

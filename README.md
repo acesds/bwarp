@@ -9,16 +9,18 @@ How does it work? I took the GPU suffix sorting from my other project, [sadcs](h
 
 Then the BWT gets entropy coded, still on the GPU. Decompression runs it all backwards: it decodes the streams, then undoes the BWT along many independent chains, starting from rows the compressor wrote down.
 
-With this design, bwarp decompresses enwik9 (1 GB) in under a second on my test machine: 0.93 s. Here are enwik8 (100 MB) and enwik9, compressed with `--segment 16 --slice 16`:
+With this design, bwarp decompresses enwik9 (1 GB) in under a second on an RTX 5070 Ti: 0.93 s. Here are enwik8 (100 MB) and enwik9, compressed with `--segment 16 --slice 16`:
 
 | | enwik8 | enwik9 |
 |---|---|---|
 | Compressed | 23,511,124 bytes | 181,939,260 bytes |
 | Ratio | 4.25:1 (1.88 bits/byte) | 5.50:1 (1.46 bits/byte) |
-| Compress | 0.26 s (2.58 ns/byte) | 1.60 s (1.60 ns/byte) |
-| Decompress | 0.20 s (2.04 ns/byte) | 0.93 s (0.93 ns/byte) |
+| Compress, RTX 5070 Ti | 0.26 s (2.58 ns/byte) | 1.60 s (1.60 ns/byte) |
+| Compress, RTX 3090 | 0.30 s (3.01 ns/byte) | 2.07 s (2.07 ns/byte) |
+| Decompress, RTX 5070 Ti | 0.20 s (2.04 ns/byte) | 0.93 s (0.93 ns/byte) |
+| Decompress, RTX 3090 | 0.23 s (2.28 ns/byte) | 1.12 s (1.12 ns/byte) |
 
-That's the wall clock for the whole process, CUDA start-up included. CUDA start-up and teardown take a bigger share of a smaller file, which is why enwik8 is slower per byte. I've only measured it on my own machine, an RTX 5070 Ti with a Ryzen 7 5800X and an NVMe SSD under Windows 11, so your times will differ ([docs/ltcb.md](docs/ltcb.md) has more).
+That's the wall clock for the whole process, CUDA start-up included. CUDA start-up and teardown take a bigger share of a smaller file, which is why enwik8 is slower per byte. Both GPUs were measured in the same machine, with a Ryzen 7 5800X and an NVMe SSD under Windows 11, so your times will differ ([docs/ltcb.md](docs/ltcb.md) and [docs/rtx3090.md](docs/rtx3090.md) have more).
 
 This is about speed only, so the model is simple on purpose. If ratio is what you're after, context mixing is usually the better fit. Here's all the modeling bwarp does:
 - The BWT is cut into slices (32 KiB by default), and each slice into 32 lanes, one per thread of a warp.
@@ -28,7 +30,7 @@ This is about speed only, so the model is simple on purpose. If ratio is what yo
 - Each segment (32 KiB by default) gets a semi-static model: its token counts, quantized and stored at the front of the block, and fixed while coding.
 - Interleaved rANS codes the tokens, one state per lane, so a warp decodes a whole slice in lockstep.
 
-The [docs/format.md](docs/format.md) has all the details.
+The [docs/format.md](docs/format.md) has all the details, and [docs/internals.md](docs/internals.md) explains how the GPU code works.
 
 ## Complexity
 
@@ -37,7 +39,7 @@ For a block of n bytes:
 - **Building the BWT** takes O(n log ℓ) work, where ℓ is the length of the longest repeated substring, so O(n log n) at worst (think of a file of one repeated byte). Only the prefix doubling depends on ℓ. Radix sorts handle the first 36 characters. After that, each doubling round doubles the compared length, starting at 32, and keeps only the suffixes still tied. The class sorts are O(n), and so is the merge in practice: a comparison looks at no more than 31 characters, then at one rank of each suffix. Strictly, the merge's binary searches add O((n/128) log n), fewer than 2 comparisons per byte for blocks of up to 2^30 bytes. On enwik9 the doubling rounds take about 4% of the build.
 - **Entropy coding** is O(n) both ways.
 - **The inverse BWT** is O(n): one counting pass for the LF mapping, then n steps spread over many independent chains.
-- **GPU memory** peaks at about 10n bytes to compress. Decompressing takes about 6.3n plus the compressed block, or 10.3n when a block has at most 2,048 chains, because those also walk forward. The CUDA runtime adds its own ~1.4 GiB on top.
+- **GPU memory** peaks at about 10n bytes to compress. Decompressing takes about 5.3n plus the compressed block and 67 KB per segment, which is another 2n at the default segment size. A block with at most 2,048 chains takes 4n more, because those also walk forward. The CUDA runtime adds its own ~1.4 GiB on top.
 - **Host memory** is about a block's input plus its output, twice over when a file has more than one block, so the next block can be read meanwhile.
 
 ## Requirements
@@ -119,7 +121,7 @@ With the ClangCL toolset, the CUDA 13.5 Visual Studio integration fails CMake's 
 - `src/codec/`: the format (`format.h`), table coding (`table.h`) and container (`container.h`), shared by CPU and GPU, and the CPU reference codec.
 - `src/common/`: the BWT checker, CRC-32C (SSE4.2, on several threads for large inputs) and file I/O.
 - `src/cli/`: the command line and the selftest.
-- `docs/`: the [commands](docs/commands.md), the [format](docs/format.md) and the [Large Text Compression Benchmark figures](docs/ltcb.md).
+- `docs/`: the [commands](docs/commands.md), the [format](docs/format.md), the [inner workings of the GPU code](docs/internals.md), the [Large Text Compression Benchmark figures](docs/ltcb.md) and the [RTX 3090 measurements](docs/rtx3090.md).
 - `tools/`: `ltcb.ps1`, which measures those figures.
 
 ## License

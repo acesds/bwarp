@@ -19,7 +19,7 @@
 using namespace bwarp;
 
 namespace {
-    // Records the table's decisions, then encodes them backwards with rANS: the final state, then the words.
+    // Records a table's decisions, then encodes them backwards with rANS.
     class TableWriter {
      public:
         uint32_t bit(Probability& prob, uint32_t b) {
@@ -93,14 +93,12 @@ namespace {
         }
     }
 
-    // Lane j of a slice [begin, end).
     void laneRange(uint32_t begin, uint32_t end, int j, uint32_t& laneBegin, uint32_t& laneEnd) {
         const uint32_t size = end - begin, lb = laneBytes(size);
         laneBegin = begin + std::min(uint32_t(j) * lb, size);
         laneEnd = begin + std::min(uint32_t(j + 1) * lb, size);
     }
 
-    // A table, with the frequencies both sides derive from it and, when encoding, the counts it quantizes.
     struct Model : TableData {
         uint32_t symbolFreq[kMaxContexts][256] = {};
         uint32_t symbolCum[kMaxContexts][257] = {};
@@ -128,18 +126,21 @@ namespace {
     void finishModel(Model& model) {
         for (uint32_t c = 0; c < model.contexts; c++) {
             if (model.symbolUsed[c]) {
-                toFrequencies(model.symbolQ[c], model.alphabet, model.mantissa, model.symbolFreq[c], model.symbolCum[c]);
+                toFrequencies(model.symbolQ[c], model.alphabet, model.mantissa, model.symbolFreq[c],
+                    model.symbolCum[c]);
             }
         }
 
         for (uint32_t c = 0; c < lengthContexts(model.contexts); c++) {
             if (model.lengthUsed[c]) {
-                toFrequencies(model.lengthQ[c], model.lengthCodes, model.mantissa, model.lengthFreq[c], model.lengthCum[c]);
+                toFrequencies(model.lengthQ[c], model.lengthCodes, model.mantissa, model.lengthFreq[c],
+                    model.lengthCum[c]);
             }
         }
     }
 
-    void buildModel(const std::vector<Run>& runs, uint32_t contexts, uint32_t mantissa, uint32_t lengthCodes, Model& model) {
+    void buildModel(const std::vector<Run>& runs, uint32_t contexts, uint32_t mantissa, uint32_t lengthCodes,
+        Model& model) {
         uint32_t tokenCount[256] = {};
 
         for (const Run& run : runs) {
@@ -200,7 +201,7 @@ namespace {
         finishModel(model);
     }
 
-    // What the model's table and the segment's symbols and length codes cost, in 1/kCostScale bits.
+    // Returns the estimated cost of the table and the segment's tokens, in 1/kCostScale bits.
     uint64_t modelCost(Model& model) {
         const uint32_t* cost = encodingCosts();
         CostCoder coder(cost);
@@ -227,12 +228,11 @@ namespace {
         return bits;
     }
 
-    // Writes the segment's table for the context count up to maxContexts and the count precision
-    // that minimize the table's and the stream's estimated bits together, the first of equals.
+    // Writes the segment's table with the context count (up to maxContexts) and precision of the lowest estimated cost.
     void chooseModel(const std::vector<Run>& runs, uint32_t maxContexts, uint32_t lengthCodes, Model& best,
         std::vector<uint8_t>& out) {
         constexpr uint32_t kContextCounts[] = {1, 2, 4, 8, 16};
-        constexpr uint32_t kMantissas = 2;  // up to kMaxCountMantissa: finer counts did not pay on Silesia
+        constexpr uint32_t kMantissas = 2;  // finer counts didn't help on Silesia
         auto model = std::make_unique<Model>();
         uint64_t bestBits = UINT64_MAX;
 
@@ -276,8 +276,7 @@ namespace {
         uint32_t length;
     };
 
-    // Encodes the slice with the model and appends its stream to out: the 32 final states, then the words.
-    // Adds the slice's tokens to tokenTotal.
+    // Encodes the slice with the model, appends its stream to out and adds its tokens to tokenTotal.
     void encodeSlice(const uint8_t* bwt, uint32_t begin, uint32_t end, const Model& model, std::vector<uint8_t>& out,
         int64_t& tokenTotal) {
         std::vector<Token> lanes[kLanes];
@@ -358,7 +357,6 @@ namespace {
         }
     }
 
-    // Slot -> index tables of one model, for decoding.
     struct SlotTables {
         uint8_t symbol[kMaxContexts][kProbScale];
         uint8_t length[kMaxLengthContexts][kProbScale];
@@ -503,7 +501,7 @@ const uint32_t* encodingCosts() {
 int chooseLogSample(uint32_t n, uint64_t codedBytes, int recordedLogSample) {
     using namespace bwarp;
 
-    // More chains than 2^13 don't make the inverse faster; fewer cost speed where psi fits the L2.
+    // More than 2^13 chains aren't faster.
     const int floor = std::max(recordedLogSample, kAutoMinLogSample);
     const int enough = n > 0 ? static_cast<int>(floorLog2(n)) - kAutoLogChains : 0;
     int k = std::clamp(enough, floor, std::max(floor, kAutoMaxLogSample));
@@ -590,8 +588,7 @@ bool encodeBwt(const uint8_t* bwt, int32_t n, int32_t primary, uint32_t checksum
         return false;
     }
 
-    // The tables and streams first, at offsets relative to their start: the automatic sample interval, and so the
-    // index written before them, depends on their size.
+    // Encode the tables and streams first, as the automatic sample interval depends on their size.
     const Layout coding(static_cast<uint32_t>(n), params.logSegment, params.logSlice, kMaxLogSample);
     const uint32_t lengthCodes = lengthCodeCount(params.logSlice);
     std::vector<uint64_t> segmentOffsets(coding.segments + 1), sliceOffsets(coding.slices + 1);

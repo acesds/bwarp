@@ -1,7 +1,5 @@
 /*
- * checker.h - A simple BWT checker.
- *
- * Runs in O(n) time and O(n) memory.
+ * checker.h - A simple BWT checker. Runs in O(n) time and O(n) memory.
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * From sadcs (https://github.com/acesds/sadcs), BWT path only.

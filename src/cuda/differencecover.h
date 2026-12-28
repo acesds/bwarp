@@ -1,8 +1,8 @@
 /*
  * differencecover.h - The difference cover modulo 32 and its lookup tables, built at compile time.
  *
- * For any positions i and j there's a k < 32 with i + k and j + k both sampled, so two suffixes agreeing
- * on k characters are ordered by the sample ranks at i + k and j + k.
+ * For any positions i and j there's a k < 32 with i + k and j + k both sampled, so two suffixes
+ * agreeing on k characters are ordered by the sample ranks at i + k and j + k.
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * From sadcs (https://github.com/acesds/sadcs), BWT path only.
@@ -163,11 +163,13 @@ class DifferenceCover {
     static constexpr std::array<bool, V> kIsMember = cover_detail::makeMembership<V>(CoverSet<V>::kElements);
     static constexpr std::array<uint8_t, V> kElementsBelow = cover_detail::makeElementsBelow<V>(CoverSet<V>::kElements);
     static constexpr std::array<uint16_t, V> kAnchors = cover_detail::makeAnchors<V>(CoverSet<V>::kElements);
-    static constexpr std::array<uint16_t, V> kNextSampleDistances = cover_detail::makeNextSampleDistances<V>(CoverSet<V>::kElements);
+    static constexpr std::array<uint16_t, V> kNextSampleDistances =
+        cover_detail::makeNextSampleDistances<V>(CoverSet<V>::kElements);
 
  public:
     static constexpr int kNextSampleDistanceCount = cover_detail::maxValue(kNextSampleDistances) + 1;
 
-    static_assert(cover_detail::isSortedAndUnique<V>(CoverSet<V>::kElements), "cover elements must be sorted, unique, start at 0");
+    static_assert(cover_detail::isSortedAndUnique<V>(CoverSet<V>::kElements),
+        "cover elements must be sorted, unique, start at 0");
     static_assert(cover_detail::coversEveryDistance<V>(kAnchors), "the cover set is not a difference cover");
 };

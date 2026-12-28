@@ -12,9 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 
-// The CRC-32C of size bytes, continuing from crc, that of the bytes before (0 for none): crc32c("123456789") is
-// 0xE3069283. With SSE4.2's crc32 instruction, and on several threads for large inputs.
+// Returns the CRC-32C of size bytes, continuing from crc, that of the bytes before (0 for none).
 uint32_t crc32c(const void* data, size_t size, uint32_t crc = 0);
 
-// The CRC-32C of A then B, from that of A, that of B and B's size.
+// Returns the CRC-32C of A followed by B, given both checksums and the size of B.
 uint32_t crc32cCombine(uint32_t crcA, uint32_t crcB, uint64_t sizeB);

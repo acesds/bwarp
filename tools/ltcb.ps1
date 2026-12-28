@@ -1,9 +1,14 @@
-# ltcb.ps1 - Measures bwarp as the Large Text Compression Benchmark reports it.
+# ltcb.ps1 - Measures bwarp for the Large Text Compression Benchmark (LTCB).
 #
-# For enwik8 and enwik9: the compressed size, and the wall-clock time of the whole compress and decompress
-# processes (CUDA start-up and teardown included), the best of -Runs; checks each round trip. Then the
-# decompresser size: the zipped source (git archive of HEAD), and the total LTCB ranks by.
+# Compresses and decompresses enwik8 and enwik9, checks that the output matches the input, and reports:
 #
+#   - the compressed size of each file
+#   - the compression and decompression time in ns/byte: the best of -Runs runs, timing the whole
+#     process, including CUDA start-up and teardown
+#   - the decompresser size, which is the size of the zipped source code
+#   - the compressed size of enwik9 plus the decompresser size, the total that LTCB ranks by
+#
+# Usage:
 #   powershell -File tools\ltcb.ps1 -Data <dir with enwik8 and enwik9> [-Runs 3] [-Exe <bwarp.exe>]
 #
 # Part of bwarp, a GPU-based BWT file compressor.

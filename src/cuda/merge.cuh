@@ -1,12 +1,10 @@
 /*
- * merge.cuh - Merges the 7 sorted class lists into the BWT.
+ * merge.cuh - Merges the 7 sorted class lists into the BWT (docs/internals.md).
  *
- *   1. Every g-th element of each list is a splitter; the splitters are sorted by this merge one level down.
- *   2. Binary searches give each splitter its position in every list.
- *   3. The output is cut into tiles at splitters.
- *   4. One block per tile merges its sublists in shared memory.
- *
- * Steps 1 to 3 work in the output buffer, so they don't add to the peak memory.
+ *   1. Take every g-th element of each list as a splitter and sort the splitters.
+ *   2. Find the position of each splitter in every list.
+ *   3. Cut the output into tiles at splitters.
+ *   4. Merge each tile in shared memory, one block per tile.
  *
  * Part of bwarp, a GPU-based BWT file compressor.
  * From sadcs (https://github.com/acesds/sadcs), BWT path only.
@@ -25,16 +23,16 @@
 #include "devicecommon.cuh"
 
 namespace gpusa {
-    // Per splitter: its position in each of the 7 lists, then their sum.
+    // Each splitter has its position in each of the 7 lists, then their sum.
     constexpr int kPositionStride = 8;
 
     struct MergeInput {
-        const uint64_t* text;   // padded with zero words
-        const uint32_t* ranks;  // compact, padded
-        const uint32_t* lists;  // text positions, the sorted lists concatenated
+        const uint64_t* text;           // padded with zero words
+        const uint32_t* ranks;          // compact, padded
+        const uint32_t* lists;          // text positions, the sorted lists concatenated
         uint32_t n;
         ClassLists layout;
-        uint32_t* samples = nullptr;  // Bwt: the row of text position p at samples[(p >> logSample) - 1], p > 0
+        uint32_t* samples = nullptr;    // the row of text position p > 0 goes to samples[(p >> logSample) - 1]
         uint32_t logSample = 0;
     };
 
@@ -72,8 +70,7 @@ namespace gpusa {
         return in.ranks[compactIndex(i + k)] < in.ranks[compactIndex(j + k)];
     }
 
-    // An element's first 16 characters and the ranks of the 7 sample positions in its window.
-    // Comparisons reaching past 16 characters read the text.
+    // The first 16 characters of a suffix and the 7 sample ranks in its window.
     constexpr int kRecordWords = 2;
 
     struct __align__(16) MergeRecord {
@@ -130,7 +127,8 @@ namespace gpusa {
 
     // ---- step 1: splitters -------------------------------------------------------------------
 
-    __global__ void pickSplitters(ClassLists layout, ClassLists splitters, uint32_t g, uint32_t count, uint32_t* sorted) {
+    __global__ void pickSplitters(ClassLists layout, ClassLists splitters, uint32_t g, uint32_t count,
+        uint32_t* sorted) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < count) {
@@ -140,7 +138,8 @@ namespace gpusa {
         }
     }
 
-    __global__ void gatherSplitterPositions(MergeInput in, ClassLists splitters, uint32_t g, uint32_t count, uint32_t* out) {
+    __global__ void gatherSplitterPositions(MergeInput in, ClassLists splitters, uint32_t g, uint32_t count,
+        uint32_t* out) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < count) {
@@ -150,7 +149,8 @@ namespace gpusa {
         }
     }
 
-    __global__ void childToParent(ClassLists layout, ClassLists splitters, uint32_t g, const uint32_t* childSorted, uint32_t count, uint32_t* sorted) {
+    __global__ void childToParent(ClassLists layout, ClassLists splitters, uint32_t g, const uint32_t* childSorted,
+        uint32_t count, uint32_t* sorted) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t < count) {
@@ -208,9 +208,9 @@ namespace gpusa {
         return in.ranks[compactIndex(i + k)] < r.ranks[cWindowSlot[j % kCoverPeriod][k]];
     }
 
-    // On entry, row t holds the number of each list's splitters before splitter t, which bounds the search
-    // to g - 1 elements.
-    __global__ void searchLists(MergeInput in, const uint32_t* sorted, uint32_t* positions, uint32_t count, uint32_t g) {
+    // Finds each splitter's position in every list. On entry, row t counts each list's splitters before it.
+    __global__ void searchLists(MergeInput in, const uint32_t* sorted, uint32_t* positions, uint32_t count,
+        uint32_t g) {
         const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (t >= count) {
@@ -268,8 +268,9 @@ namespace gpusa {
 
     // ---- step 3: tiles -----------------------------------------------------------------------
 
-    // tileStart[k] = the last splitter whose output position is <= k * tileTarget.
-    __global__ void cutTiles(const uint32_t* positions, uint32_t count, uint32_t* tileStart, uint32_t tiles, uint32_t tileTarget) {
+    // tileStart[k] is the last splitter with an output position <= k * tileTarget.
+    __global__ void cutTiles(const uint32_t* positions, uint32_t count, uint32_t* tileStart, uint32_t tiles,
+        uint32_t tileTarget) {
         const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (k > tiles) {
@@ -277,7 +278,7 @@ namespace gpusa {
         }
 
         if (k == tiles) {
-            tileStart[k] = count;  // sentinel row: all lists complete
+            tileStart[k] = count;  // the end of all lists
             return;
         }
 
@@ -306,7 +307,8 @@ namespace gpusa {
         uint32_t outBase;
     };
 
-    __global__ void gatherTileRows(const uint32_t* positions, const uint32_t* tileStart, uint32_t tiles, uint32_t* rows) {
+    __global__ void gatherTileRows(const uint32_t* positions, const uint32_t* tileStart, uint32_t tiles,
+        uint32_t* rows) {
         const uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
 
         if (k <= tiles) {
@@ -318,7 +320,7 @@ namespace gpusa {
         }
     }
 
-    // False for an empty tile.
+    // Returns false for an empty tile.
     __device__ bool tileInfo(const ClassLists& layout, const uint32_t* rows, uint32_t tile, TileInfo& info) {
         const uint32_t* p0 = rows + static_cast<size_t>(tile) * kPositionStride;
         const uint32_t* p1 = p0 + kPositionStride;
@@ -345,17 +347,17 @@ namespace gpusa {
     constexpr int kPairs = kClasses * (kClasses - 1) / 2;
     constexpr uint32_t kMergePerThread = 2;
 
-    // Indices: a splitter level's order. Bwt: T[p - 1] at byte r + 1; byte 0 is left for the sentinel's row,
-    // and suffix 0's row is recorded instead of written.
+    // Indices writes the order of the splitters, Bwt the character before each suffix.
     enum class MergeOutput { Indices, Bwt };
 
     __device__ __forceinline__ uint8_t characterBefore(const MergeInput& in, uint32_t p) {
         return p == 0 ? 0 : reinterpret_cast<const uint8_t*>(in.text)[p - 1];
     }
 
-    // Bwt: rows are those of the n + 1 rotations, the sentinel's first, so suffix p's is r + 1.
+    // For the BWT, row 0 is the sentinel's, so output r is row r + 1.
     template <MergeOutput kOut>
-    __device__ __forceinline__ void writeOutput(const MergeInput& in, uint32_t* out, uint32_t r, uint32_t index, uint32_t p, uint8_t before, uint32_t* suffixZeroRow) {
+    __device__ __forceinline__ void writeOutput(const MergeInput& in, uint32_t* out, uint32_t r, uint32_t index,
+        uint32_t p, uint8_t before, uint32_t* suffixZeroRow) {
         if constexpr (kOut == MergeOutput::Indices) {
             out[r] = index;
         } else if (p == 0) {
@@ -369,22 +371,21 @@ namespace gpusa {
         }
     }
 
-    // The records, then a 16-bit counter per record.
     __host__ __device__ constexpr size_t mergeSharedBytes(uint32_t capacity) {
         return static_cast<size_t>(capacity) * sizeof(MergeRecord) + (static_cast<size_t>(capacity) + 1) / 2 * 4;
     }
 
-    // An element's output row is its index in its own list plus the number of smaller elements in the others.
-    // The counts come from walking the merge paths of all 21 pairs of sublists, cut into chunks, one per thread.
+    // Merges a tile by counting, for each element, the smaller ones in the other lists.
     template <MergeOutput kOut>
-    __device__ void mergeTile(const MergeInput& in, const TileInfo& info, uint32_t* out, uint32_t* suffixZeroRow, MergeRecord* records, uint32_t* counts) {
+    __device__ void mergeTile(const MergeInput& in, const TileInfo& info, uint32_t* out, uint32_t* suffixZeroRow,
+        MergeRecord* records, uint32_t* counts) {
         __shared__ uint32_t pairStart[kPairs + 1];  // first chunk of each pair
         __shared__ uint8_t pairList[kPairs][2];
         __shared__ uint32_t chunk;
 
         if (threadIdx.x == 0) {
             {
-                // Chunk size such that all chunks take one round of the block's threads.
+                // Choose the chunk size so that each thread gets at most one chunk.
                 const uint32_t steps = (kClasses - 1) * info.size;
                 const uint32_t lanes = blockDim.x > kPairs ? blockDim.x - kPairs : 1;
                 const uint32_t c = max(1u, (steps + lanes - 1) / lanes);
@@ -398,7 +399,8 @@ namespace gpusa {
                         pairStart[q] = total;
                         pairList[q][0] = static_cast<uint8_t>(a);
                         pairList[q][1] = static_cast<uint8_t>(b);
-                        const bool empty = info.segment[a] == info.segment[a + 1] || info.segment[b] == info.segment[b + 1];
+                        const bool empty = info.segment[a] == info.segment[a + 1] ||
+                            info.segment[b] == info.segment[b + 1];
 
                         total += empty ? 0 : (length + c - 1) / c;
                     }
@@ -412,11 +414,11 @@ namespace gpusa {
         __syncthreads();
 
         const uint32_t size = info.size;
-        // Read with the records; the output loop visits the same elements. capacity <= kMergePerThread * threads.
+        // Needs capacity <= kMergePerThread * threads.
         uint8_t before[kMergePerThread];
 
         {
-            // All list reads first, then all text and rank reads, so that a thread's loads are in flight together.
+            // Read all lists first, then all texts and ranks, so that the loads overlap.
             uint32_t p[kMergePerThread];
             MergeRecord loaded[kMergePerThread];
 
@@ -477,7 +479,7 @@ namespace gpusa {
             uint32_t d = (item - pairStart[q]) * c;
             const uint32_t end = min(d + c, lengthA + lengthB);
 
-            // Diagonal search: the elements of A among the first d of the pair's merge.
+            // Find how many of the first d merged elements come from A.
             uint32_t lo = d > lengthB ? d - lengthB : 0, hi = min(d, lengthA);
 
             while (lo < hi) {
@@ -526,7 +528,8 @@ namespace gpusa {
     }
 
     template <MergeOutput kOut>
-    __global__ void mergeShared(MergeInput in, const uint32_t* rows, uint32_t* out, uint32_t capacity, uint32_t* overflowCount, uint32_t* overflow, uint32_t* suffixZeroRow) {
+    __global__ void mergeShared(MergeInput in, const uint32_t* rows, uint32_t* out, uint32_t capacity,
+        uint32_t* overflowCount, uint32_t* overflow, uint32_t* suffixZeroRow) {
         extern __shared__ __align__(16) unsigned char sharedBytes[];
         MergeRecord* records = reinterpret_cast<MergeRecord*>(sharedBytes);
         uint32_t* counts = reinterpret_cast<uint32_t*>(records + capacity);
@@ -549,9 +552,10 @@ namespace gpusa {
         }
     }
 
-    // Tiles over mergeShared's capacity, with a larger one. Tiles larger still fall back to binary searches.
+    // Merges the tiles that are too large for mergeShared(). Even larger ones use binary searches.
     template <MergeOutput kOut>
-    __global__ void mergeOverflow(MergeInput in, const uint32_t* rows, uint32_t* out, uint32_t capacity, const uint32_t* overflowCount, const uint32_t* overflow, uint32_t* suffixZeroRow) {
+    __global__ void mergeOverflow(MergeInput in, const uint32_t* rows, uint32_t* out, uint32_t capacity,
+        const uint32_t* overflowCount, const uint32_t* overflow, uint32_t* suffixZeroRow) {
         extern __shared__ __align__(16) unsigned char sharedBytes[];
         MergeRecord* records = reinterpret_cast<MergeRecord*>(sharedBytes);
         uint32_t* counts = reinterpret_cast<uint32_t*>(records + capacity);
@@ -608,8 +612,6 @@ namespace gpusa {
         }
     }
 
-    // ---- host --------------------------------------------------------------------------------
-
     struct MergeParams {
         uint32_t g = 128;                 // splitter spacing
         uint32_t tileTarget = 256;        // elements per tile
@@ -620,7 +622,6 @@ namespace gpusa {
         int levels = 1;                   // levels of splitter merging below the top one
     };
 
-    // The defaults above, or the overrides of a BWARP_TUNING build (tuning.h).
     inline MergeParams tunedMergeParams() {
         const Tuning& t = tuning();
         MergeParams p;
@@ -636,7 +637,7 @@ namespace gpusa {
         return p;
     }
 
-    // One level of the merge. A child level merges the splitters; the lowest level sorts them with CUB.
+    // One level of the merge. A child level sorts the splitters; the lowest level uses CUB.
     class Merger {
      public:
         void plan(const ClassLists& layout, const MergeParams& params, int depth) {
@@ -685,7 +686,7 @@ namespace gpusa {
                    + (m_child ? count * 2 : 0);         // child lists, child output
         }
 
-        // Beyond scratchWords(), including the levels below; valid after queryTemp().
+        // Returns the device memory needed besides the scratch, for all levels. Call queryTemp() first.
         int64_t bytes() const {
             int64_t total = (static_cast<int64_t>(m_tiles) + 1) * (kPositionStride + 1) * 4  // rows, overflow
                             + 8 + static_cast<int64_t>(std::max<size_t>(m_tempBytes, 1));
@@ -697,7 +698,7 @@ namespace gpusa {
             return total;
         }
 
-        // scratch: scratchWords() words free until run() writes the output, or null to allocate them.
+        // scratch may be the output buffer of run(). If it is null, the scratch is allocated.
         cudaError_t allocate(DeviceMemory& memory, uint32_t* scratch) {
             if (!scratch) {
                 GPUSA_TRY(memory.allocate(m_ownScratch, scratchWords()));
@@ -712,7 +713,7 @@ namespace gpusa {
 
             GPUSA_TRY(memory.allocate(m_rows, (static_cast<size_t>(m_tiles) + 1) * kPositionStride));
             GPUSA_TRY(memory.allocate(m_overflow, static_cast<size_t>(m_tiles) + 1));
-            GPUSA_TRY(memory.allocate(m_overflowCount, 2));  // and suffix 0's row
+            GPUSA_TRY(memory.allocate(m_overflowCount, 2));  // the count, then suffix 0's row
             GPUSA_TRY(memory.allocate(m_temp, m_tempBytes));
 
             return m_child ? m_child->allocate(memory, nullptr) : cudaSuccess;
@@ -743,9 +744,11 @@ namespace gpusa {
                 MergeInput childInput = in;
 
                 childInput.lists = m_childLists;
-                gatherSplitterPositions<<<blocksFor(m_count), threadsPerBlock()>>>(in, m_splitters, p.g, m_count, m_childLists);
+                gatherSplitterPositions<<<blocksFor(m_count), threadsPerBlock()>>>(in, m_splitters, p.g, m_count,
+                    m_childLists);
                 GPUSA_TRY(m_child->run(childInput, m_childSorted, MergeOutput::Indices));
-                childToParent<<<blocksFor(m_count), threadsPerBlock()>>>(m_layout, m_splitters, p.g, m_childSorted, m_count, m_sorted);
+                childToParent<<<blocksFor(m_count), threadsPerBlock()>>>(m_layout, m_splitters, p.g, m_childSorted,
+                    m_count, m_sorted);
             } else {
                 size_t bytes = m_tempBytes;
 
@@ -763,7 +766,7 @@ namespace gpusa {
 
             searchLists<<<blocksFor(m_count), threadsPerBlock()>>>(in, m_sorted, m_positions, m_count, p.g);
 
-            // The end sentinel: every list complete.
+            // The last row marks the end of all lists.
             uint32_t sentinel[kPositionStride] = {};
 
             for (int l = 0; l < kClasses; l++) {
@@ -771,12 +774,13 @@ namespace gpusa {
             }
 
             sentinel[kClasses] = m_total;
-            GPUSA_TRY(cudaMemcpy(m_positions + static_cast<size_t>(m_count) * kPositionStride, sentinel, sizeof sentinel,
-                cudaMemcpyHostToDevice));
+            GPUSA_TRY(cudaMemcpy(m_positions + static_cast<size_t>(m_count) * kPositionStride, sentinel,
+                sizeof sentinel, cudaMemcpyHostToDevice));
 
             sumPositions<<<blocksFor(m_count), threadsPerBlock()>>>(m_positions, m_count);
             cutTiles<<<blocksFor(
-                static_cast<uint64_t>(m_tiles) + 1), threadsPerBlock()>>>(m_positions, m_count, m_tileStart, m_tiles, p.tileTarget);
+                static_cast<uint64_t>(m_tiles) + 1), threadsPerBlock()>>>(m_positions, m_count, m_tileStart, m_tiles,
+                p.tileTarget);
             gatherTileRows<<<blocksFor(
                 static_cast<uint64_t>(m_tiles) + 1), threadsPerBlock()>>>(m_positions, m_tileStart, m_tiles, m_rows);
             GPUSA_TRY(cudaMemsetAsync(m_overflowCount, 0, sizeof(uint32_t)));
@@ -808,14 +812,15 @@ namespace gpusa {
         cudaError_t launchMerge(const MergeInput& in, uint32_t* out, size_t shared, int sms) {
             const size_t overflowShared = mergeSharedBytes(m_params.overflowCapacity);
 
-            GPUSA_TRY(cudaFuncSetAttribute(
-                mergeShared<kOut>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shared)));
-            GPUSA_TRY(cudaFuncSetAttribute(
-                mergeOverflow<kOut>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(overflowShared)));
-            mergeShared<kOut><<<m_tiles, m_params.threads, shared>>>(
-                in, m_rows, out, m_params.capacity, m_overflowCount, m_overflow, m_overflowCount + 1);
-            mergeOverflow<kOut><<<sms * 2, m_params.overflowThreads, overflowShared>>>(
-                in, m_rows, out, m_params.overflowCapacity, m_overflowCount, m_overflow, m_overflowCount + 1);
+            GPUSA_TRY(cudaFuncSetAttribute(mergeShared<kOut>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(shared)));
+            GPUSA_TRY(cudaFuncSetAttribute(mergeOverflow<kOut>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(overflowShared)));
+            mergeShared<kOut><<<m_tiles, m_params.threads, shared>>>(in, m_rows, out, m_params.capacity,
+                m_overflowCount, m_overflow, m_overflowCount + 1);
+            mergeOverflow<kOut><<<sms * 2, m_params.overflowThreads, overflowShared>>>(in, m_rows, out,
+                m_params.overflowCapacity, m_overflowCount, m_overflow, m_overflowCount + 1);
+
             return cudaSuccess;
         }
 

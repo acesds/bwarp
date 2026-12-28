@@ -1,9 +1,6 @@
 /*
  * selftest.cpp - The built-in test suite (bwarp selftest).
  *
- * The checker, CRC-32C, the codec on the CPU and GPU, the GPU BWT construction verified by the checker, and the
- * compress and decompress commands on temporary files.
- *
  * Part of bwarp, a GPU-based BWT file compressor.
  * Copyright (c) 2026 Alex Schumacher
  * Licensed under the MIT License; see the LICENSE file for details.
@@ -31,7 +28,6 @@
 namespace {
     constexpr int32_t kLargeTextSize = 1 << 22;
 
-    // splitmix64, with fixed seeds.
     struct Rng {
         uint64_t state;
 
@@ -114,9 +110,6 @@ namespace {
         return std::vector<uint8_t>(s, s + strlen(s));
     }
 
-    // ---- checker -------------------------------------------------------------------------------
-
-    // Worked out by hand.
     struct KnownBwt {
         const char* text;
         const char* bwt;
@@ -130,8 +123,10 @@ namespace {
         {"mississippi", "ipssmpissii", 5},
     };
 
-    void testChecker(Suite& suite, const std::string& name, const std::vector<uint8_t>& text, const Bwt& bwt, bool valid) {
-        const CheckResult result = checkBwt(text.data(), static_cast<int32_t>(text.size()), bwt.bytes.data(), bwt.primary);
+    void testChecker(Suite& suite, const std::string& name, const std::vector<uint8_t>& text, const Bwt& bwt,
+        bool valid) {
+        const CheckResult result = checkBwt(text.data(), static_cast<int32_t>(text.size()), bwt.bytes.data(),
+            bwt.primary);
 
         suite.cases++;
 
@@ -169,8 +164,6 @@ namespace {
         }
     }
 
-    // ---- checksum ------------------------------------------------------------------------------
-
     uint32_t crc32cBitwise(const uint8_t* p, size_t size) {
         uint32_t c = ~0u;
 
@@ -185,7 +178,6 @@ namespace {
         return ~c;
     }
 
-    // Checks crc32c() against the bit-by-bit definition, at every alignment and on a large input split over threads.
     void runChecksumCases(Suite& suite) {
         printf("selftest: CRC-32C...\n");
 
@@ -234,10 +226,8 @@ namespace {
         }
     }
 
-    // ---- codec ---------------------------------------------------------------------------------
-
-    // Returns whether the GPU decoder and decompressor accept exactly what the CPU decoder accepts, with the same result.
-    // The CPU decoder doesn't invert the BWT, so the decompressor's checksum mismatches count as accepted.
+    // Runs the CPU decoder, the GPU decoder and the GPU decompressor on the same data.
+    // Returns whether they agree; a checksum mismatch counts as accepted, as the CPU decoder checks none.
     bool sameAsCpu(const std::vector<uint8_t>& encoded, size_t size) {
         std::vector<uint8_t> cpu, gpu, text;
         int32_t cpuPrimary = -1, gpuPrimary = -1;
@@ -281,16 +271,18 @@ namespace {
 
         suite.cases++;
 
-        // Not a BWT either, so any checksum will do: decodeBwt() only passes it on.
+        // Any checksum will do, as decodeBwt() doesn't check it.
         const uint32_t checksum = crc32c(input.data(), input.size());
 
-        if (!encodeBwt(input.data(), n, inputPrimary, checksum, samples.data(), bwarp::kMinLogSample, params, encoded)) {
+        if (!encodeBwt(input.data(), n, inputPrimary, checksum, samples.data(), bwarp::kMinLogSample, params,
+            encoded)) {
             suite.reportFailure(label, "encoder refused", -1);
             return;
         }
 
         uint32_t decodedChecksum = 0;
-        const bool bwtDecoded = decodeBwt(encoded.data(), encoded.size(), decoded, primary, &decodedSamples, &decodedChecksum);
+        const bool bwtDecoded = decodeBwt(encoded.data(), encoded.size(), decoded, primary, &decodedSamples,
+            &decodedChecksum);
         bool same = bwtDecoded &&
             primary == inputPrimary &&
             decoded == input &&
@@ -324,10 +316,9 @@ namespace {
             }
         }
 
-        // Every truncation must be refused.
         suite.cases++;
 
-        // About 97 sizes, spread evenly over the whole stream; every size for streams under 97 bytes.
+        // Test about 97 sizes, evenly spread.
         const size_t truncationStep = std::max<size_t>(1, encoded.size() / 97);
 
         for (size_t size = 0; size < encoded.size(); size += truncationStep) {
@@ -385,7 +376,8 @@ namespace {
         std::vector<uint8_t> runs;
 
         while (runs.size() < 400000) {
-            runs.insert(runs.end(), 1 + rng.nextBelow(rng.nextBelow(2) ? 8 : 5000), static_cast<uint8_t>(rng.nextBelow(6)));
+            runs.insert(runs.end(), 1 + rng.nextBelow(rng.nextBelow(2) ? 8 : 5000),
+                static_cast<uint8_t>(rng.nextBelow(6)));
         }
 
         inputs.push_back({"random runs", runs});
@@ -402,11 +394,8 @@ namespace {
         }
     }
 
-    // ---- commands ------------------------------------------------------------------------------
-
     namespace fs = std::filesystem;
 
-    // Runs "bwarp <args>": true if it succeeded.
     bool runArgs(CommandRunner command, std::vector<std::string> args) {
         std::vector<char*> argv;
 
@@ -424,8 +413,6 @@ namespace {
         return readWholeFile(path.string().c_str(), bytes) && bytes == expected;
     }
 
-    // Runs the compress and decompress commands on temporary files through command, as main() would, and checks
-    // the round trips and the refused or failed cases.
     void runCommandCases(Suite& suite, CommandRunner command) {
         GpuDevice device;
 
@@ -492,7 +479,7 @@ namespace {
             }
         }
 
-        // packed holds blocks of 64 KiB: text.bwarp five of them.
+        // The files in packed have blocks of 64 KiB. text.bwarp has five of them.
         const fs::path text = root / "packed" / "text.bwarp", broken = root / "broken.bwarp", result = root / "result";
         std::vector<uint8_t> bytes;
         bwarp::BlockHeader header;
@@ -509,7 +496,7 @@ namespace {
             !bwarp::readBlockHeader(bytes.data(), header)) {
             suite.reportFailure("commands, wrong checksum", "cannot read the compressed file", -1);
         } else {
-            // The second block's checksum.
+            // Damage the checksum of the second block.
             const size_t second = bwarp::get64(bytes.data() + header.layout.indexBytes() - 8);
             std::vector<uint8_t> wrong = bytes;
 
@@ -520,7 +507,7 @@ namespace {
                 suite.reportFailure("commands, wrong checksum", "not refused, or the output left", -1);
             }
 
-            // Cut by a byte, at the end of the first block, and with a whole file after its last block.
+            // Cut off the last byte, cut after the first block, or append another file.
             std::vector<uint8_t> appended = bytes;
             appended.insert(appended.end(), bytes.begin(), bytes.end());
 
@@ -544,13 +531,11 @@ namespace {
         fs::remove_all(root, error);
     }
 
-    // ---- GPU -----------------------------------------------------------------------------------
-
-    // Shared by the GPU cases, created with no reserve so that its pool grows and is reused across them.
+    // The context that the GPU cases share. It reserves nothing, so its pool has to grow.
     GpuDecompressContext* decompressContext = nullptr;
 
-    // The construction, checked, then compressed and decompressed on the GPU.
-    void testGpu(Suite& suite, const std::string& name, const std::vector<uint8_t>& input, GpuBwtContext* context = nullptr) {
+    void testGpu(Suite& suite, const std::string& name, const std::vector<uint8_t>& input,
+        GpuBwtContext* context = nullptr) {
         const int32_t n = static_cast<int32_t>(input.size());
         EncodeParams params;
         Bwt bwt;
@@ -592,8 +577,7 @@ namespace {
             return;
         }
 
-        // The whole compression on the device, which records samples every 2^kAutoMinLogSample positions:
-        // with automatic sampling, the CPU encoder picks the same from those recorded here.
+        // gpuCompress() must match the CPU encoder, also with automatic sampling.
         if (context) {
             EncodeParams automatic = params;
             std::vector<uint8_t> expected;
@@ -623,7 +607,7 @@ namespace {
             return;
         }
 
-        // A stored checksum one bit off.
+        // Flip a bit of the stored checksum.
         std::vector<uint8_t> wrong = encoded;
 
         wrong[20] ^= 1;
@@ -634,7 +618,6 @@ namespace {
             return;
         }
 
-        // Into a buffer of exactly the text's size, then one byte short of it.
         if (n > 0) {
             std::vector<uint8_t> buffer(input.size());
             size_t size = 0;
@@ -649,7 +632,7 @@ namespace {
                 return;
             }
 
-            // With the shared context: the check left to the caller, then made, also of the wrong checksum.
+            // With the shared context, the caller checks the checksum. Also try a wrong one.
             uint32_t stored = 0;
 
             buffer.assign(buffer.size(), 0);
@@ -672,7 +655,7 @@ namespace {
         }
     }
 
-    // Largest first, so each construction runs in memory an earlier one left dirty.
+    // Largest first, so that later cases run in memory that is already dirty.
     void runGpuContextCases(Suite& suite, Rng& rng) {
         constexpr int32_t kCapacity = 20000000;
         GpuBwtContext* context = nullptr;
@@ -697,7 +680,7 @@ namespace {
             testGpu(suite, "context, random sigma=2 #" + std::to_string(i), randomText(rng, n, 2), context);
         }
 
-        // Larger than the capacity: refused, and the context still works afterwards.
+        // An input above the capacity must be refused, and the context must still work afterwards.
         std::vector<uint8_t> tooLarge(kCapacity + 1, 'a');
         int32_t primary = 0;
 

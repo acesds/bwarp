@@ -106,12 +106,11 @@ namespace bwarp {
         std::vector<uint64_t> sliceOffsets;    // streams, then the end of the last
     };
 
-    // Rows of the n + 1 sorted rotations: the sentinel's is 0, so the others are in [1, n].
+    // Rows are in [1, n], as row 0 is the sentinel's. An empty text has only row 0.
     inline bool validRow(uint32_t row, uint32_t n) {
         return n == 0 ? row == 0 : row >= 1 && row <= n;
     }
 
-    // The fixed header at a block's start, before the index.
     struct BlockHeader {
         Layout layout;
         uint32_t primary = 0;
@@ -142,7 +141,7 @@ namespace bwarp {
         return true;
     }
 
-    // False unless the header is valid, the rows in range and the offsets ascend over exactly the rest of the data.
+    // Reads the header and index of a block. Returns false if they are invalid.
     inline bool readContainer(const uint8_t* data, size_t size, Container& container) {
         BlockHeader header;
 
@@ -188,7 +187,10 @@ namespace bwarp {
         const auto& tables = container.segmentOffsets;
         const auto& streams = container.sliceOffsets;
 
-        return tables.front() == layout.indexBytes() && tables.back() == streams.front() && streams.back() == size &&
-               std::is_sorted(tables.begin(), tables.end()) && std::is_sorted(streams.begin(), streams.end());
+        return
+            tables.front() == layout.indexBytes() &&
+            tables.back() == streams.front() &&
+            streams.back() == size &&
+            std::is_sorted(tables.begin(), tables.end()) && std::is_sorted(streams.begin(), streams.end());
     }
 }
