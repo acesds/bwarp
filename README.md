@@ -16,11 +16,11 @@ With this design, bwarp decompresses enwik9 (1 GB) in under a second on an RTX 5
 | Compressed | 23,511,124 bytes | 181,939,260 bytes |
 | Ratio | 4.25:1 (1.88 bits/byte) | 5.50:1 (1.46 bits/byte) |
 | Compress, RTX 5070 Ti | 0.26 s (2.58 ns/byte) | 1.60 s (1.60 ns/byte) |
-| Compress, RTX 3090 | 0.30 s (3.01 ns/byte) | 2.07 s (2.07 ns/byte) |
+| Compress, RTX 3090 | 0.30 s (2.99 ns/byte) | 1.94 s (1.94 ns/byte) |
 | Decompress, RTX 5070 Ti | 0.20 s (2.04 ns/byte) | 0.93 s (0.93 ns/byte) |
-| Decompress, RTX 3090 | 0.23 s (2.28 ns/byte) | 1.12 s (1.12 ns/byte) |
+| Decompress, RTX 3090 | 0.22 s (2.19 ns/byte) | 1.02 s (1.02 ns/byte) |
 
-That's the wall clock for the whole process, CUDA start-up included. CUDA start-up and teardown take a bigger share of a smaller file, which is why enwik8 is slower per byte. Both GPUs were measured in the same machine, with a Ryzen 7 5800X and an NVMe SSD under Windows 11, so your times will differ ([docs/ltcb.md](docs/ltcb.md) and [docs/rtx3090.md](docs/rtx3090.md) have more).
+That's the wall clock for the whole process, CUDA start-up included. CUDA start-up and teardown take a bigger share of a smaller file, which is why enwik8 is slower per byte. Both GPUs were measured in the same machine, with a Ryzen 7 5800X and an NVMe SSD under Windows 11, so your times will differ. The RTX 5070 Ti figures are from v0.1.0, the RTX 3090 figures from v0.2.0 ([docs/ltcb.md](docs/ltcb.md) and [docs/rtx3090.md](docs/rtx3090.md) have more).
 
 This is about speed only, so the model is simple on purpose. If ratio is what you're after, context mixing is usually the better fit. Here's all the modeling bwarp does:
 - The BWT is cut into slices (32 KiB by default), and each slice into 32 lanes, one per thread of a warp.
@@ -44,7 +44,7 @@ For a block of n bytes:
 
 ## Requirements
 
-- **An NVIDIA Ampere GPU (RTX 30 series) or newer.** The GPU code is built for sm_86 and sm_120, tested on an RTX 3090 and an RTX 5070 Ti; the RTX 40 series runs the sm_86 code but is untested. The v0.1.0 binaries contain sm_120 only, so they need an RTX 50 series GPU.
+- **An NVIDIA Ampere GPU (RTX 30 series) or newer.** The GPU code is built for sm_86 and sm_120, tested on an RTX 3090 and an RTX 5070 Ti; the RTX 40 series runs the sm_86 code but is untested.
 - **An NVIDIA driver for CUDA 13**, version 580 or newer. The CUDA runtime is built into bwarp.
 - **Windows:** 64-bit Windows 10 or 11. Nothing else needs installing.
 - **Linux:** x86-64 with glibc 2.34 and the C++ library of GCC 13.2 or newer, for example Ubuntu 24.04, Debian 13 or Fedora 39.
